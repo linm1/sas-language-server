@@ -1,0 +1,80 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "DS2",
+  "scopeName": "source.ds2",
+  "patterns": [
+    {
+      "include": "source.sas#comments"
+    },
+    {
+      "include": "source.sas#macro"
+    },
+    {
+      "name": "string.quoted.single.ds2",
+      "begin": "'",
+      "end": "'",
+      "applyEndPatternLast": true,
+      "patterns": [
+        {
+          "name": "constant.character.escape.ds2",
+          "match": "''"
+        }
+      ]
+    },
+    {
+      "name": "variable.other.quoted.ds2",
+      "begin": "\"",
+      "end": "\"",
+      "applyEndPatternLast": true,
+      "patterns": [
+        {
+          "name": "constant.character.escape.ds2",
+          "match": "\"\""
+        }
+      ]
+    },
+    {
+      "match": "(?i)\\b(method)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "captures": {
+        "1": {
+          "name": "keyword.other.ds2"
+        },
+        "2": {
+          "name": "entity.name.function.ds2"
+        }
+      }
+    },
+    {
+      "match": "(?i)\\b(package|thread)\\s+([A-Za-z_][A-Za-z0-9_.]*)",
+      "captures": {
+        "1": {
+          "name": "keyword.other.ds2"
+        },
+        "2": {
+          "name": "entity.name.type.ds2"
+        }
+      }
+    },
+    {
+      "match": "(?i)\\b(?:if|then|else|do|end|to|by|while|until|select|when|otherwise|leave|continue|return|goto|stop|output|enddata|endthread|endpackage|run|quit)\\b",
+      "name": "keyword.control.ds2"
+    },
+    {
+      "match": "(?i)\\b(?:varchar|char|character|nchar|nvarchar|double|float|real|integer|int|bigint|smallint|tinyint|decimal|dec|numeric|date|time|timestamp|binary|varbinary|hash|hiter|matrix|logger|vararray)\\b",
+      "name": "storage.type.ds2"
+    },
+    {
+      "match": "(?i)\\b(?:data|thread|package|method|dcl|declare|set|merge|drop|keep|retain|rename|put|overwrite|this|in|and|or|not|eq|ne|lt|le|gt|ge|having|private|public|forward|program|by|sqlstmt|from|where|as|label|format|informat|nodup|static)\\b",
+      "name": "keyword.other.ds2"
+    },
+    {
+      "include": "source.sas#numbers"
+    },
+    {
+      "include": "source.sas#functions"
+    },
+    {
+      "include": "source.sas#operators"
+    }
+  ]
+}

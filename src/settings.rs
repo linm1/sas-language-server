@@ -1,0 +1,78 @@
+//! The settings that a client sends in the initialization options and in workspace/didChangeConfiguration.
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use serde_json::Value;
+
+/// The settings of the server.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Settings {
+    /// The directories whose `.sas` files define autocall macros. A relative directory is resolved against the first
+    /// workspace folder.
+    pub autocall: Vec<String>,
+    /// The names of macro variables that are defined outside the workspace, such as in an autoexec file.
+    pub macro_variables: Vec<String>,
+    pub diagnostics: DiagnosticSettings,
+}
+
+/// The checks that can be turned off.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DiagnosticSettings {
+    /// Warns about macro variable references without a definition in the workspace.
+    pub undefined_macro_variables: bool,
+    /// Marks %LOCAL macro variables that the macro does not use.
+    pub unused_local_macro_variables: bool,
+}
+
+impl Default for DiagnosticSettings {
+    fn default() -> DiagnosticSettings {
+        DiagnosticSettings { undefined_macro_variables: true, unused_local_macro_variables: true }
+    }
+}
+
+impl Settings {
+    /// Reads the settings from a JSON value. The value is either the settings object itself or an object with the
+    /// settings under the key `sasLanguageServer` or `sas`. A value that does not decode gives the default settings.
+    pub fn from_value(value: Option<&Value>) -> Settings {
+        let Some(value) = value else { return Settings::default() };
+        let inner = value.get("sasLanguageServer").or_else(|| value.get("sas")).unwrap_or(value);
+        serde_json::from_value(inner.clone()).unwrap_or_default()
+    }
+
+    /// Returns the autocall directories as absolute paths.
+    pub fn autocall_directories(&self, roots: &[PathBuf]) -> Vec<PathBuf> {
+        self.autocall
+            .iter()
+            .map(|directory| {
+                let path = Path::new(directory);
+                match roots.first() {
+                    Some(root) if path.is_relative() => root.join(path),
+                    _ => path.to_path_buf(),
+                }
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+    use serde_json::json;
+
+    #[test]
+    fn reads_nested_and_partial_settings() {
+        let settings = Settings::from_value(Some(&json!({ "sasLanguageServer": { "autocall": ["macros"] } })));
+        assert_eq!(settings.autocall, ["macros"]);
+        assert!(settings.diagnostics.undefined_macro_variables);
+        let settings = Settings::from_value(Some(
+            &json!({ "diagnostics": { "undefinedMacroVariables": false }, "macroVariables": ["env"] }),
+        ));
+        assert!(!settings.diagnostics.undefined_macro_variables);
+        assert!(settings.diagnostics.unused_local_macro_variables);
+        assert_eq!(settings.macro_variables, ["env"]);
+        assert_eq!(Settings::from_value(Some(&json!(3))), Settings::default());
+    }
+}

@@ -1,0 +1,5 @@
+# Rust artifacts
+target/
+
+# macOS folder metadata
+.DS_Store

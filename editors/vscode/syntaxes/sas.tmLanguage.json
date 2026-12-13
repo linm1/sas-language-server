@@ -1,0 +1,308 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "SAS",
+  "scopeName": "source.sas",
+  "patterns": [
+    {
+      "include": "#embedded"
+    },
+    {
+      "include": "#datalines"
+    },
+    {
+      "include": "#code"
+    }
+  ],
+  "repository": {
+    "code": {
+      "patterns": [
+        {
+          "include": "#comments"
+        },
+        {
+          "include": "#strings"
+        },
+        {
+          "include": "#macro"
+        },
+        {
+          "include": "#steps"
+        },
+        {
+          "include": "#keywords"
+        },
+        {
+          "include": "#numbers"
+        },
+        {
+          "include": "#functions"
+        },
+        {
+          "include": "#operators"
+        }
+      ]
+    },
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.block.sas",
+          "begin": "/\\*",
+          "end": "\\*/",
+          "captures": {
+            "0": {
+              "name": "punctuation.definition.comment.sas"
+            }
+          }
+        },
+        {
+          "name": "comment.line.macro.sas",
+          "begin": "%\\*",
+          "end": ";",
+          "captures": {
+            "0": {
+              "name": "punctuation.definition.comment.sas"
+            }
+          }
+        },
+        {
+          "name": "comment.line.statement.sas",
+          "begin": "(?:^|(?<=;))\\s*(\\*)",
+          "end": ";",
+          "beginCaptures": {
+            "1": {
+              "name": "punctuation.definition.comment.sas"
+            }
+          },
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.comment.sas"
+            }
+          }
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.single.sas",
+          "begin": "'",
+          "end": "(?i)'(?:(?:dt|[dtnxb])(?![A-Za-z0-9_]))?",
+          "applyEndPatternLast": true,
+          "patterns": [
+            {
+              "name": "constant.character.escape.sas",
+              "match": "''"
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.double.sas",
+          "begin": "\"",
+          "end": "(?i)\"(?:(?:dt|[dtnxb])(?![A-Za-z0-9_]))?",
+          "applyEndPatternLast": true,
+          "patterns": [
+            {
+              "name": "constant.character.escape.sas",
+              "match": "\"\""
+            },
+            {
+              "include": "#macro-variables"
+            }
+          ]
+        }
+      ]
+    },
+    "macro-variables": {
+      "match": "&+[A-Za-z_][A-Za-z0-9_]*\\.?",
+      "name": "variable.other.macro.sas"
+    },
+    "macro": {
+      "patterns": [
+        {
+          "include": "#macro-variables"
+        },
+        {
+          "match": "(?i)(%macro)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "keyword.control.macro.sas"
+            },
+            "2": {
+              "name": "entity.name.function.macro.sas"
+            }
+          }
+        },
+        {
+          "match": "(?i)%\\b(?:macro|mend|let|if|then|else|do|end|to|by|while|until|global|local|put|include|goto|return|abort|sysexec|syscall|symdel|copy|window|display|input|keydef|label)\\b",
+          "name": "keyword.control.macro.sas"
+        },
+        {
+          "match": "(?i)%\\b(?:str|nrstr|quote|nrquote|bquote|nrbquote|superq|unquote|eval|sysevalf|scan|qscan|substr|qsubstr|upcase|qupcase|lowcase|qlowcase|index|length|sysfunc|qsysfunc|sysget|symexist|symglobl|symlocal|cmpres|qcmpres|left|qleft|trim|qtrim|verify|nrbquote|sysmacexec|sysmacexist|sysmexecname|datatyp|compstor|validchs)\\b",
+          "name": "support.function.macro.sas"
+        },
+        {
+          "match": "%[A-Za-z_][A-Za-z0-9_]*",
+          "name": "entity.name.function.macro.sas"
+        }
+      ]
+    },
+    "steps": {
+      "patterns": [
+        {
+          "match": "(?i)(?:^|(?<=;))\\s*\\b(proc)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "keyword.other.step.sas"
+            },
+            "2": {
+              "name": "support.class.procedure.sas"
+            }
+          }
+        },
+        {
+          "match": "(?i)(?:^|(?<=;))\\s*\\b(data)\\b",
+          "captures": {
+            "1": {
+              "name": "keyword.other.step.sas"
+            }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "match": "(?i)\\b(?:if|then|else|do|end|to|by|while|until|over|select|when|otherwise|output|delete|stop|return|leave|continue|goto|link|abort|run|quit)\\b",
+          "name": "keyword.control.sas"
+        },
+        {
+          "match": "(?i)\\b(?:set|merge|update|modify|where|keep|drop|rename|retain|length|format|informat|label|array|attrib|infile|input|file|put|call|libname|filename|options|title\\d*|footnote\\d*|ods|class|var|tables?|model|id|freq|weight|noprint|create|from|group|order|having|as|on|join|left|right|inner|full|outer|union|except|intersect|insert|into|values|alter|view|distinct|case|is|null|like|between|exists|missing|and|or|not|in|of|eq|ne|lt|le|gt|ge|dcl|declare|submit|endsubmit)\\b",
+          "name": "keyword.other.sas"
+        },
+        {
+          "match": "(?i)\\b_(?:n|error|all|numeric|character|null|data|last|infile|iorc)_\\b",
+          "name": "variable.language.sas"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "match": "(?i)\\b[0-9][0-9a-f]*x\\b",
+          "name": "constant.numeric.hex.sas"
+        },
+        {
+          "match": "(?:\\b[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][-+]?[0-9]+)?\\b",
+          "name": "constant.numeric.sas"
+        }
+      ]
+    },
+    "functions": {
+      "match": "\\b([A-Za-z_][A-Za-z0-9_]*)(?=\\s*\\()",
+      "captures": {
+        "1": {
+          "name": "entity.name.function.sas"
+        }
+      }
+    },
+    "operators": {
+      "match": "\\|\\||!!|\\*\\*|<>|><|[<>^~\u00ac!=]=|[-+*/=<>^~\u00ac|&]",
+      "name": "keyword.operator.sas"
+    },
+    "datalines": {
+      "begin": "(?i)(?:^|(?<=;))\\s*\\b(datalines|cards|lines)(4?)\\s*(;)",
+      "beginCaptures": {
+        "1": {
+          "name": "keyword.other.sas"
+        },
+        "2": {
+          "name": "keyword.other.sas"
+        },
+        "3": {
+          "name": "punctuation.terminator.sas"
+        }
+      },
+      "end": "^\\s*;+\\s*$",
+      "contentName": "string.unquoted.datalines.sas"
+    },
+    "embedded": {
+      "patterns": [
+        {
+          "begin": "(?i)(?:^|(?<=;))\\s*\\b(proc)\\s+(ds2)\\b[^;]*(;)",
+          "beginCaptures": {
+            "1": {
+              "name": "keyword.other.step.sas"
+            },
+            "2": {
+              "name": "support.class.procedure.sas"
+            }
+          },
+          "end": "(?i)\\b(quit)\\s*(;)",
+          "endCaptures": {
+            "1": {
+              "name": "keyword.control.sas"
+            }
+          },
+          "contentName": "meta.embedded.block.ds2",
+          "patterns": [
+            {
+              "include": "source.ds2"
+            }
+          ]
+        },
+        {
+          "begin": "(?i)(?:^|(?<=;))\\s*\\b(proc)\\s+(cas)\\b[^;]*(;)",
+          "beginCaptures": {
+            "1": {
+              "name": "keyword.other.step.sas"
+            },
+            "2": {
+              "name": "support.class.procedure.sas"
+            }
+          },
+          "end": "(?i)\\b(quit)\\s*(;)",
+          "endCaptures": {
+            "1": {
+              "name": "keyword.control.sas"
+            }
+          },
+          "contentName": "meta.embedded.block.casl",
+          "patterns": [
+            {
+              "include": "source.casl"
+            }
+          ]
+        },
+        {
+          "begin": "(?i)(?:^|(?<=;))\\s*\\b(proc)\\s+(sql)\\b[^;]*(;)",
+          "beginCaptures": {
+            "1": {
+              "name": "keyword.other.step.sas"
+            },
+            "2": {
+              "name": "support.class.procedure.sas"
+            }
+          },
+          "end": "(?i)\\b(quit)\\s*(;)",
+          "endCaptures": {
+            "1": {
+              "name": "keyword.control.sas"
+            }
+          },
+          "contentName": "meta.embedded.block.sql",
+          "patterns": [
+            {
+              "include": "#comments"
+            },
+            {
+              "include": "#macro"
+            },
+            {
+              "include": "source.sql"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Build server",
+      "type": "shell",
+      "command": "cargo build && node editors/vscode/scripts/copy-server.mjs",
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "Compile extension",
+      "type": "npm",
+      "script": "compile",
+      "path": "editors/vscode",
+      "problemMatcher": ["$tsc"]
+    },
+    {
+      "label": "Build extension and server",
+      "dependsOn": ["Build server", "Compile extension"],
+      "group": { "kind": "build", "isDefault": true }
+    }
+  ]
+}

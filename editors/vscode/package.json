@@ -1,0 +1,182 @@
+{
+  "name": "tree-sitter-sas-language-client",
+  "displayName": "SAS, DS2 and CASL (tree-sitter language server)",
+  "description": "Runs sas-language-server for SAS, DS2 and CASL files",
+  "publisher": "tree-sitter-sas",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ThomasThelen/sas-language-server"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "main": "./out/extension.js",
+  "activationEvents": [],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    }
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "sas",
+        "aliases": [
+          "SAS",
+          "sas"
+        ],
+        "extensions": [
+          ".sas"
+        ],
+        "configuration": "./language-configuration.json"
+      },
+      {
+        "id": "ds2",
+        "aliases": [
+          "DS2",
+          "ds2"
+        ],
+        "extensions": [
+          ".ds2"
+        ],
+        "configuration": "./language-configuration.json"
+      },
+      {
+        "id": "casl",
+        "aliases": [
+          "CASL",
+          "casl"
+        ],
+        "extensions": [
+          ".casl"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "sas",
+        "scopeName": "source.sas",
+        "path": "./syntaxes/sas.tmLanguage.json",
+        "embeddedLanguages": {
+          "meta.embedded.block.ds2": "ds2",
+          "meta.embedded.block.casl": "casl",
+          "meta.embedded.block.sql": "sql"
+        }
+      },
+      {
+        "language": "ds2",
+        "scopeName": "source.ds2",
+        "path": "./syntaxes/ds2.tmLanguage.json"
+      },
+      {
+        "language": "casl",
+        "scopeName": "source.casl",
+        "path": "./syntaxes/casl.tmLanguage.json"
+      },
+      {
+        "scopeName": "markdown.sas.codeblock",
+        "path": "./syntaxes/markdown-codeblock.tmLanguage.json",
+        "injectTo": [
+          "text.html.markdown"
+        ],
+        "embeddedLanguages": {
+          "meta.embedded.block.sas": "sas",
+          "meta.embedded.block.ds2": "ds2",
+          "meta.embedded.block.casl": "casl"
+        }
+      }
+    ],
+    "commands": [
+      {
+        "command": "sasLanguageServer.restart",
+        "title": "Restart Language Server",
+        "category": "SAS"
+      }
+    ],
+    "configuration": {
+      "title": "SAS language server",
+      "properties": {
+        "sasLanguageServer.path": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "The path of the sas-language-server executable. When empty, the executable included in the extension is used, or sas-language-server on the PATH if the extension does not include one."
+        },
+        "sasLanguageServer.autocall": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Directories whose .sas files define autocall macros. A relative directory is resolved against the first workspace folder."
+        },
+        "sasLanguageServer.macroVariables": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Names of macro variables that are defined outside the workspace, such as in an autoexec file."
+        },
+        "sasLanguageServer.diagnostics.undefinedMacroVariables": {
+          "type": "boolean",
+          "default": true,
+          "description": "Reports macro variable references whose name no file of the workspace defines."
+        },
+        "sasLanguageServer.diagnostics.unusedLocalMacroVariables": {
+          "type": "boolean",
+          "default": true,
+          "description": "Marks %LOCAL macro variables that the macro does not use."
+        },
+        "sasLanguageServer.log": {
+          "type": "string",
+          "enum": [
+            "error",
+            "warn",
+            "info",
+            "debug"
+          ],
+          "default": "warn",
+          "description": "The level of the messages that the server writes to its output channel. A change takes effect when the server restarts."
+        },
+        "sasLanguageServer.trace.server": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
+          "default": "off",
+          "description": "Traces the messages between VS Code and the language server."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile && node scripts/copy-license.mjs",
+    "compile": "tsc -p .",
+    "watch": "tsc -watch -p .",
+    "copy-server": "node scripts/copy-server.mjs",
+    "test": "vscode-test",
+    "package": "vsce package"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/mocha": "^10.0.10",
+    "@types/node": "^20.11.0",
+    "@types/vscode": "~1.85.0",
+    "@vscode/test-cli": "^0.0.15",
+    "@vscode/test-electron": "^3.1.0",
+    "@vscode/vsce": "^4.1.1",
+    "mocha": "^12.0.3",
+    "typescript": "^5.4.0"
+  }
+}

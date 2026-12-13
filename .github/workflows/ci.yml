@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+# The server depends on the grammar crates through the path ../tree-sitter-sas, so both repositories are checked out
+# next to each other.
+defaults:
+  run:
+    working-directory: sas-language-server
+
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: sas-language-server
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ThomasThelen/tree-sitter-sas-lang
+          ref: main
+          path: tree-sitter-sas
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: External corpus of the grammar repository
+        working-directory: tree-sitter-sas
+        run: cargo xtask fetch
+
+      - name: Tests, lints and formatting
+        run: |
+          cargo test --locked
+          cargo clippy --locked --all-targets -- --deny warnings
+          cargo fmt --check
+
+  vscode:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: sas-language-server
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ThomasThelen/tree-sitter-sas-lang
+          ref: main
+          path: tree-sitter-sas
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build the server into the extension
+        run: |
+          cargo build --locked
+          node editors/vscode/scripts/copy-server.mjs
+
+      - name: Compile, test and package the VS Code client extension
+        working-directory: sas-language-server/editors/vscode
+        run: |
+          npm ci --no-audit --no-fund
+          npm run compile
+          xvfb-run -a npm test
+          npm run package -- --target linux-x64

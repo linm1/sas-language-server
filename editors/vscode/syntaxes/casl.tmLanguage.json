@@ -1,0 +1,97 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "CASL",
+  "scopeName": "source.casl",
+  "patterns": [
+    {
+      "include": "source.sas#comments"
+    },
+    {
+      "include": "source.sas#macro"
+    },
+    {
+      "name": "string.unquoted.source.casl",
+      "begin": "(?i)\\b(source)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(;)",
+      "beginCaptures": {
+        "1": {
+          "name": "keyword.other.casl"
+        },
+        "2": {
+          "name": "variable.other.casl"
+        }
+      },
+      "end": "(?i)\\b(endsource)\\s*(;)",
+      "endCaptures": {
+        "1": {
+          "name": "keyword.other.casl"
+        }
+      }
+    },
+    {
+      "name": "string.quoted.single.casl",
+      "begin": "'",
+      "end": "'",
+      "applyEndPatternLast": true,
+      "patterns": [
+        {
+          "name": "constant.character.escape.casl",
+          "match": "''"
+        }
+      ]
+    },
+    {
+      "name": "string.quoted.double.casl",
+      "begin": "\"",
+      "end": "\"",
+      "applyEndPatternLast": true,
+      "patterns": [
+        {
+          "name": "constant.character.escape.casl",
+          "match": "\"\""
+        },
+        {
+          "include": "source.sas#macro-variables"
+        }
+      ]
+    },
+    {
+      "match": "(?i)\\b(function)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+      "captures": {
+        "1": {
+          "name": "keyword.other.casl"
+        },
+        "2": {
+          "name": "entity.name.function.casl"
+        }
+      }
+    },
+    {
+      "match": "(?i)\\b(?:if|then|else|do|end|to|by|while|until|over|return|goto|exit)\\b",
+      "name": "keyword.control.casl"
+    },
+    {
+      "match": "(?i)\\b(?:function|action|print|describe|saveresult|casout|dataout|replace|and|or|not|in|eq|ne|lt|le|gt|ge|loadactionset|source|endsource)\\b",
+      "name": "keyword.other.casl"
+    },
+    {
+      "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\.([A-Za-z_][A-Za-z0-9_]*)(?=\\s*(?:/|;|\\{|[A-Za-z_][A-Za-z0-9_]*\\s*=))",
+      "captures": {
+        "1": {
+          "name": "support.class.actionset.casl"
+        },
+        "2": {
+          "name": "entity.name.function.action.casl"
+        }
+      }
+    },
+    {
+      "include": "source.sas#numbers"
+    },
+    {
+      "include": "source.sas#functions"
+    },
+    {
+      "include": "source.sas#operators"
+    }
+  ]
+}
