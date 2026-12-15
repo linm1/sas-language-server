@@ -1,0 +1,93 @@
+# Accuracy eval, external sweep and latency benchmark
+
+These measure the offline validator of [CONTRACT.md](CONTRACT.md) from outside. They were written from the contract and
+the SAS 9.4 documentation by an author who did not write the rules, and they use only the compiled binary.
+
+SAS was not run. The study in `tests/clinical` is valid SAS 9.4 by review, not by execution, and the same holds for the
+claim that each seed is an error.
+
+## Run
+
+```
+cargo +1.90.0 test --test clinical_eval -- --nocapture
+cargo +1.90.0 test --test clinical_eval seeds_are -- --nocapture    # seed counts only, needs no `check`
+cargo +1.90.0 build --release
+python scripts/bench_validate.py <baseline binary> <new binary> <workspace dir> <target file>
+```
+
+- `clinical_eval` writes `target/clinical-eval.json`: every seed with its class, file, line, anchors, mutated line, new
+  findings and whether it was detected.
+- `external_sweep` (part of the same test file, not ignored: 378 files, 1.7 MB) runs `check --fail-on error` on every
+  `.sas` file under `../tree-sitter-sas/test/fixtures` (or `TREE_SITTER_SAS_DIR`). It asserts exit code 0 or 1, the JSON
+  shape and that every file is listed. It asserts nothing about findings; audit `target/external-sweep.json`.
+- The benchmark needs Python 3, standard library only. Build both binaries with `--release`. The baseline is a build
+  from before the validator. The target file is relative to the workspace or absolute inside it. It reports median and
+  p95 (nearest rank; with 5 cold runs, p95 is the slowest run). Cold MCP time runs from process start to the first
+  result.
+
+## Corpus
+
+`tests/clinical` is a synthetic study "XYZ-101": `setup.sas`, `formats.sas`, `run_all.sas`, `macros/`, `sdtm/`, `adam/`
+and `tlf/`. Programs are run from the study root. No real subject data exists. `tests/seeds` holds hand-written seeded
+programs, one defect each, marked `/*@class*/` on the defect line.
+
+## Scoring
+
+- Mutations keep the number of lines, so a mutated file is compared with its clean original by rule and line. Only
+  `error` and `warning` findings count. One seed per mutated file.
+- A finding matches a seed when its rule is accepted and its line is in `[anchor, anchor + 2]`. A class with no accepted
+  rule (a gap of the contract) is matched by any error or warning there.
+- The first anchor is the defect line. Some classes have further anchors where the same defect may rightly be reported:
+  a removed `%mend`, `%end` or `end` (the place of the closer, and for `%end` also the `%mend`, for `end` the `run;`);
+  a missing `;` before `by` in PROC SORT (the PROC line, SAS010); a removed `BY` of a merge (each `first.`/`last.` use, SAS021); a misspelled keyword (the line of the call). The test
+  prints how many seeds were detected only through a further anchor.
+- Precision: new findings that match an anchor of their seed, over all new findings. A cascade far from the defect
+  counts against precision.
+- "Covered" means the accepted set of the seed is not empty. A site is a gap when the contract lets the rule skip it:
+  a step holding a macro call, `%IF` or `%DO` (for `sort_without_by`, `merge_without_by`, `first_last_not_in_by` and
+  `data_do_without_end`).
+- Mutants of files that define macros replace the file and are checked alone, so the workspace keeps one definition of
+  each macro. Other mutants are siblings of their original in a copy of the study.
+- Asserted: no error or warning on the clean study, precision >= 0.98, recall on covered static seeds >= 0.95.
+
+## Catalogue
+
+Static: decidable from the source text. Runtime: needs the data or a SAS session.
+
+| Class | Kind | Mutation | Accepted rules |
+|---|---|---|---|
+| missing_semicolon | static | drop `;` of a step-ending `run`/`quit` before a global or step statement, between two assignments, or of a `proc` statement before `by`/`var`/`tables`/`column` | SAS001, SAS002 (PROC SORT before BY: also SAS010 at the PROC) |
+| unbalanced_paren | static | drop the first `)` of each statement | SAS001, SAS002 |
+| unbalanced_quote | static | drop the closing quote of each string | SAS001, SAS002 |
+| missing_run_before_use | static | drop `run;` of a step whose CALL SYMPUTX variable is used before the next step; gap when `%if`, `%do` or a macro call joins the step | SAS020 |
+| macro_without_mend | static | drop each `%mend` | SAS003, SAS002, SAS001 |
+| mend_name_mismatch | static | rename the name of each `%mend` | SAS004 |
+| macro_do_without_end | static | drop each `%end` | SAS002, SAS001 |
+| end_without_do | static | double each `%end` | SAS011, SAS002, SAS001 |
+| nested_open_if | static | nest an `%if` in each open-code block | SAS012 |
+| open_then_not_do | static | open code: remove `%do` and its `%end` | SAS012 |
+| open_iterative_do | static | open code: turn `%do` into an iterative `%do`; hand-written `%while`, `%until`, bare `%do` | SAS012 |
+| misspelled_proc | static | swap two letters of each procedure name | SAS013 |
+| sort_without_by | static | drop the BY of each PROC SORT | SAS010 |
+| merge_without_by | static | drop the BY of each merge step | SAS022 (SAS021 at the `first.`/`last.` uses) |
+| first_last_not_in_by | static | rename each `first.x`/`last.x`; drop the BY of a step that uses them without a merge | SAS021 |
+| symputx_same_step | static | reference the created variable in the same step | SAS020 |
+| amp_in_single_quotes | static | single-quote each string holding `&var`; gap when no variable in it is defined in the source | SAS025 |
+| ods_not_closed | static | drop the last close of a destination opened with FILE=; anchor at the open | SAS023 |
+| include_missing_file | static | misspell each literal `%include` path | SAS024 |
+| misspelled_keyword_param | static | misspell each keyword of each call of a corpus macro | SAS027 |
+| undefined_macro_var | static | misspell a defined `&var`, once per statement | none (SAS006 is info) |
+| undefined_macro_call | static | misspell each macro call | none (SAS026 is info) |
+| goto_missing_label | static | misspell each `goto`/`link` target | SAS005 |
+| data_do_without_end | static | drop each `end` of `do`/`select` | SAS002, SAS001 |
+| misspelled_function | static | misspell each function call | none |
+| misspelled_variable | runtime | misspell the first name of each `keep` | none |
+| missing_input_dataset | runtime | misspell each permanent input data set | none |
+| type_mismatch | runtime | compare a character value with a number | none |
+| by_not_sorted | runtime | swap the first two BY variables of a sort | none |
+| many_to_many_merge | runtime | drop `nodupkey` | none |
+| duplicate_transpose_id | runtime | drop a BY variable of PROC TRANSPOSE | none |
+| length_truncation | runtime | shorten a character length of 8 or more to 2 | none |
+
+The seeding reads the corpus with its own small reader (`tests/seeding/source.rs`), written for the style of this corpus
+only.
