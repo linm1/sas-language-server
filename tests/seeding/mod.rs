@@ -15,7 +15,7 @@ use source::{Statement, is_name, marked, words};
 pub const CATALOGUE: &[(&str, bool, &[&str])] = &[
     ("missing_semicolon", true, &["SAS001", "SAS002"]),
     ("unbalanced_paren", true, &["SAS001", "SAS002"]),
-    ("unbalanced_quote", true, &["SAS001", "SAS002"]),
+    ("unbalanced_quote", true, &["SAS001", "SAS002", "SAS008"]),
     ("missing_run_before_use", true, &["SAS020"]),
     ("macro_without_mend", true, &["SAS003", "SAS002", "SAS001"]),
     ("mend_name_mismatch", true, &["SAS004"]),
@@ -237,14 +237,14 @@ impl<'a> Seeder<'a> {
         for (number, step) in source.steps.iter().enumerate() {
             let statements: Vec<&Statement> = step.statements.iter().map(|&i| &source.statements[i]).collect();
             let header = statements[0];
-            if step.name != "data" {
-                if let Some(found) = words(source.code_of(header)).get(1) {
-                    let at = header.start + source.code_of(header).find(found).expect("the word is in the code");
-                    let mut swapped = found.as_bytes().to_vec();
-                    swapped.swap(0, 1);
-                    let swapped = String::from_utf8(swapped).expect("ASCII");
-                    self.one("misspelled_proc", (at, at + found.len(), swapped), header.start);
-                }
+            if step.name != "data"
+                && let Some(found) = words(source.code_of(header)).get(1)
+            {
+                let at = header.start + source.code_of(header).find(found).expect("the word is in the code");
+                let mut swapped = found.as_bytes().to_vec();
+                swapped.swap(0, 1);
+                let swapped = String::from_utf8(swapped).expect("ASCII");
+                self.one("misspelled_proc", (at, at + found.len(), swapped), header.start);
             }
             let by = statements.iter().find(|s| source.first_word(s) == "by");
             if step.name == "sort"
@@ -410,7 +410,7 @@ impl<'a> Seeder<'a> {
             };
             let same = |s: &&Statement| words(source.code_of(s)).starts_with(&["ods", destination]);
             let closes = |s: &Statement| words(source.code_of(s)).contains(&"close");
-            if !closes(statement) || source.statements[index + 1..].iter().filter(same).any(|s| closes(s)) {
+            if !closes(statement) || source.statements[index + 1..].iter().filter(same).any(closes) {
                 continue;
             }
             let opened = source.statements[..index].iter().filter(same).rfind(|s| {

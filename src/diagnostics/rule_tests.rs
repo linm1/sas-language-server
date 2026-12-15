@@ -379,3 +379,87 @@ fn does_not_report_the_end_of_a_do_that_the_tree_lost() {
     let text = "%macro m;\nproc cas;\n%do i = 1 %to 2;\n  proc ds2;\n  data t; method run(); end; enddata;\n  quit;\n%end;\n%mend m;\n";
     none(&[text], "SAS011");
 }
+
+/// The 1-based lines of the syntax findings of a program with their rules.
+fn syntax_at(text: &str) -> Vec<(&'static str, u32)> {
+    let document = parse("file:///a.sas", text);
+    findings(&Workspace::default(), &document)
+        .iter()
+        .filter(|f| matches!(f.rule, "SAS001" | "SAS002" | "SAS003" | "SAS008"))
+        .map(|f| (f.rule, f.range.start.line + 1))
+        .collect()
+}
+
+#[test]
+fn a_missing_macro_end_is_reported_at_its_do_and_fixed_where_the_token_is_missing() {
+    let text = "%macro m;\n  %if &x %then %do;\n    %put b;\n\n  %put c;\n%mend m;\n";
+    assert_eq!(syntax_at(text), [("SAS002", 2)]);
+    let finding = &found(text, "SAS002")[0];
+    assert_eq!(finding.message, "Missing `%end` for the `%do` block that opens on line 2");
+    let document = parse("file:///a.sas", text);
+    let published = diagnostics(&Workspace::default(), &document);
+    let actions = code_actions(&document, Range::new(Position::new(0, 0), Position::new(9, 0)), &published);
+    let CodeActionOrCommand::CodeAction(action) = &actions[0] else { panic!("a code action") };
+    let edits = action.edit.as_ref().unwrap().changes.as_ref().unwrap();
+    assert_eq!(edits[&document.uri][0].range.start.line, 4);
+}
+
+#[test]
+fn a_missing_end_is_reported_at_its_do_or_select() {
+    let do_if = "data a;\n  set b;\n  if x then do;\n    y = 1;\n  z = 2;\nrun;\ndata c;\nrun;\n";
+    assert_eq!(syntax_at(do_if), [("SAS002", 3)]);
+    assert_eq!(syntax_at("data a;\n  do i = 1 to 3;\n    y = 1;\nrun;\nproc print;\nrun;\n"), [("SAS002", 2)]);
+    assert_eq!(syntax_at("data a;\n  select (x);\n    when (1) y = 1;\n    otherwise;\nrun;\n"), [("SAS002", 2)]);
+    let in_macro = "%macro m;\ndata a;\n  do i = 1 to 3;\n    y = 1;\nrun;\n%mend m;\n";
+    assert_eq!(syntax_at(in_macro), [("SAS002", 3)]);
+}
+
+#[test]
+fn the_indentation_of_an_end_picks_the_block_that_has_no_end() {
+    let text = "%macro m;\n%do i = 1 %to 3;\n  %if 1 %then %do;\n    %put q;\n  data a; set b; run;\n%end;\n%mend m;\n";
+    assert_eq!(syntax_at(text), [("SAS002", 3)]);
+}
+
+#[test]
+fn a_macro_with_a_mend_is_not_reported_as_unclosed() {
+    let text = "%macro m(a=1 ;\n  %put x;\n%mend m;\n";
+    assert!(!syntax_at(text).is_empty());
+    assert_eq!(count(text, "SAS003"), 0);
+}
+
+#[test]
+fn a_step_reports_one_syntax_error_until_a_statement_parses_again() {
+    assert_eq!(syntax_at("data a;\n  x = 1 +* ;\n  y = ) ;\nrun;\n").len(), 1);
+    assert_eq!(syntax_at("data a;\n  x = ) ;\n  z = 1;\n  keep z;\n  y = ) ;\nrun;\n").len(), 2);
+    assert_eq!(syntax_at("data a;\n  x = ) ;\nrun;\ndata b;\n  y = ) ;\nrun;\n").len(), 2);
+}
+
+#[test]
+fn an_unknown_procedure_has_no_syntax_errors_in_its_body() {
+    let text = "proc erport data=a;\n  define x / 'X' (;\n  compute after; line @1 ) ; endcomp;\nrun;\n";
+    assert_eq!(count(text, "SAS013"), 1);
+    assert_eq!(syntax_at(text), []);
+}
+
+#[test]
+fn sas008_a_string_that_runs_over_statements() {
+    let text = "data a;\n  x = \"Y ;\n  z = 1;\nrun;\ndata b;\n  w = \"q\";\nrun;\n";
+    assert_eq!(at(text, "SAS008"), [(2, 7)]);
+    assert_eq!(syntax_at(text), [("SAS008", 2)]);
+    none(
+        &[
+            "data a;\n  x = 'one;\n two';\nrun;\n",
+            "proc cas;\n  code = \"\n    data a; set b;\n    run;\";\nquit;\n",
+            "data a;\n  /* it's ; \n run */\n  x = 1;\nrun;\n",
+            "data a;\n  input x $;\n  datalines;\nit's\nrun\n;\nrun;\n",
+        ],
+        "SAS008",
+    );
+}
+
+#[test]
+fn an_embedded_program_keeps_errors_that_a_parsed_statement_separates() {
+    let text = "proc ds2;\n  data _null_;\n    method a(); x = ; end;\n    method b(); dcl int y; y = 1; end;\n    method c(); z = ; end;\n  enddata;\nrun;\nquit;\n";
+    let lines: Vec<u32> = syntax_at(text).iter().map(|finding| finding.1).collect();
+    assert_eq!(lines, [3, 5]);
+}

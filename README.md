@@ -298,6 +298,7 @@ The hook configuration files are `.claude/settings.json`, `.codex/hooks.json`, `
 | `src/structure.rs` | document symbols, folding ranges and selection ranges |
 | `src/links.rs` | document links |
 | `src/diagnostics.rs`, `src/diagnostics/rules.rs` | diagnostics, their rules and quick fixes |
+| `src/diagnostics/recovery.rs` | the position of syntax errors, unbalanced quotes and the suppression of follow-up errors |
 | `src/check.rs` | the `check` command and the hooks |
 | `src/validate.rs` | the findings as `check` and the agent tools report them, and the files that a check needs |
 | `src/roots.rs` | the workspace roots and the check that a path is inside them |

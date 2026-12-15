@@ -19,6 +19,7 @@ Every finding has a rule ID, a severity (`error`, `warning`, `info`, `hint`), a 
 | SAS005 | warning | GOTO or LINK label not defined in the DATA step. |
 | SAS006 | info | Macro variable not defined in the workspace. |
 | SAS007 | hint | `%LOCAL` macro variable not used. |
+| SAS008 | error | Possible unbalanced quotation mark: in a file with a syntax error, a quoted string over several lines that holds a `;` and a later line that starts with a step or statement keyword, such as `run`, `quit`, `data`, `proc`, `%macro`, `%mend`, `%let`, `set`, `if` or `end`. |
 | SAS010 | error | PROC SORT with neither a BY nor a KEY statement. |
 | SAS011 | error | `%END` without an open `%DO`. |
 | SAS012 | error | Macro statement not valid in open code (outside `%MACRO`): a nested open-code `%IF`; a `%THEN` or `%ELSE` action that is not a `%DO` block; a `%DO` block that is not the action of `%THEN` or `%ELSE`; an iterative `%DO`, `%DO %WHILE` or `%DO %UNTIL`. Rules of SAS 9.4M5 and later. |

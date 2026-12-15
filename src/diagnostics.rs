@@ -1,16 +1,18 @@
 //! The findings of a program, which are its syntax errors and the checks of `docs/validation/CONTRACT.md`, and the
 //! quick fixes for them.
 
+mod recovery;
 #[cfg(test)]
 mod rule_tests;
 mod rules;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use lsp_types::{
     CodeAction, CodeActionKind, CodeActionOrCommand, Diagnostic, DiagnosticSeverity, DiagnosticTag, NumberOrString,
-    Range, TextEdit, WorkspaceEdit,
+    Position, Range, TextEdit, WorkspaceEdit,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tree_sitter::{Node, Tree};
 
@@ -19,6 +21,7 @@ use crate::builtins;
 use crate::document::Document;
 use crate::language::Dialect;
 use crate::workspace::Workspace;
+use recovery::{Program, Syntax};
 
 pub use rules::{Questions, questions};
 
@@ -48,7 +51,7 @@ impl Finding {
 
     pub fn severity(&self) -> DiagnosticSeverity {
         match self.rule {
-            "SAS001" | "SAS002" | "SAS003" | "SAS010" | "SAS011" | "SAS012" => DiagnosticSeverity::ERROR,
+            "SAS001" | "SAS002" | "SAS003" | "SAS008" | "SAS010" | "SAS011" | "SAS012" => DiagnosticSeverity::ERROR,
             "SAS006" | "SAS026" => DiagnosticSeverity::INFORMATION,
             "SAS007" => DiagnosticSeverity::HINT,
             _ => DiagnosticSeverity::WARNING,
@@ -77,16 +80,24 @@ pub fn diagnostics(workspace: &Workspace, document: &Document) -> Vec<Diagnostic
 /// Returns every finding of a document in the order of their positions. The workspace can hold the file of the
 /// document, which the document then replaces.
 pub fn findings(workspace: &Workspace, document: &Document) -> Vec<Finding> {
-    let mut found = Vec::new();
-    syntax(document, &document.tree, 0, &document.text, &mut found);
-    for program in &document.embedded {
-        syntax(document, &program.tree, program.offset, &program.text, &mut found);
+    let program = (document.dialect == Dialect::Sas)
+        .then(|| Program::read(&document.text, document.tree.root_node().has_error()));
+    let closed_macros = program.as_ref().map(|program| program.closed_macros.clone()).unwrap_or_default();
+    let mut errors = Vec::new();
+    syntax(document, &document.tree, 0, &document.text, &closed_macros, &mut errors);
+    for embedded in &document.embedded {
+        syntax(document, &embedded.tree, embedded.offset, &embedded.text, &closed_macros, &mut errors);
     }
-    if document.dialect == Dialect::Sas {
-        // A %MACRO without %MEND makes the statements of its body look like open code.
-        let unclosed = found.iter().any(|finding| finding.rule == "SAS003");
+    let mut found = Vec::new();
+    if let Some(program) = program {
         rules::check(workspace, document, &mut found);
+        let errors = program.recover(document, errors, &found);
+        // A %MACRO without %MEND makes the statements of its body look like open code.
+        let unclosed = errors.iter().any(|finding| finding.rule == "SAS003");
         found.retain(|finding| !(unclosed && matches!(finding.rule, "SAS011" | "SAS012")));
+        found.extend(errors);
+    } else {
+        found.extend(errors.into_iter().map(|error| error.finding));
     }
     if workspace.settings.diagnostics.undefined_macro_variables {
         undefined_macro_variables(workspace, document, &mut found);
@@ -165,7 +176,14 @@ fn unused_local_macro_variables(document: &Document, found: &mut Vec<Finding>) {
 }
 
 /// Appends the ERROR and MISSING nodes of a tree whose text starts at a byte offset of the document.
-fn syntax(document: &Document, tree: &Tree, offset: usize, text: &str, found: &mut Vec<Finding>) {
+fn syntax(
+    document: &Document,
+    tree: &Tree,
+    offset: usize,
+    text: &str,
+    closed_macros: &HashSet<usize>,
+    found: &mut Vec<Syntax>,
+) {
     let mut stack = vec![tree.root_node()];
     while let Some(node) = stack.pop() {
         if !node.has_error() {
@@ -182,43 +200,68 @@ fn syntax(document: &Document, tree: &Tree, offset: usize, text: &str, found: &m
                 format!("Insert {described} here, or remove the text that expects it."),
             );
             finding.data = (!node.is_named()).then(|| json!({ "insert": token }));
-            found.push(finding);
+            let at = offset + node.start_byte();
+            found.push(Syntax { finding, start: at, end: at });
             continue;
         }
         if node.is_error() {
-            let start = offset + node.start_byte();
-            let end = offset + node.end_byte();
-            let first_line_end =
-                text[node.start_byte()..node.end_byte()].find('\n').map(|index| start + index).unwrap_or(end);
+            let (start, end) = (offset + node.start_byte(), offset + node.end_byte());
+            let is_macro = text[node.start_byte()..].get(..6).is_some_and(|word| word.eq_ignore_ascii_case("%macro"));
+            // A definition that has its %MEND is broken inside, where the first error of the node is.
+            let node = if is_macro && closed_macros.contains(&start) { first_error(node) } else { node };
+            if node.is_missing() {
+                stack.push(node);
+                continue;
+            }
+            let at = offset + node.start_byte();
+            let first_line_end = text[node.start_byte()..node.end_byte()]
+                .find('\n')
+                .map(|index| at + index)
+                .unwrap_or(offset + node.end_byte());
             let mut words = text[node.start_byte()..node.end_byte()].split_whitespace();
             let unexpected = words.next().unwrap_or("");
             let shown: String = unexpected.chars().take(40).collect();
-            if unexpected.get(..6).is_some_and(|start| start.eq_ignore_ascii_case("%macro")) {
+            if unexpected.get(..6).is_some_and(|start| start.eq_ignore_ascii_case("%macro"))
+                && !closed_macros.contains(&at)
+            {
                 let name: String = unexpected[6..]
                     .chars()
                     .chain(words.next().unwrap_or("").chars())
                     .skip_while(|c| !(c.is_ascii_alphanumeric() || *c == '_'))
                     .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
                     .collect();
-                found.push(Finding::new(
+                let finding = Finding::new(
                     "SAS003",
-                    document.range(start..start + 6),
+                    document.range(at..at + 6),
                     format!("%MACRO {name} has no matching %MEND statement"),
                     format!("Add `%mend {name};` after the last statement of the macro."),
-                ));
+                );
+                found.push(Syntax { finding, start, end });
                 continue;
             }
-            found.push(Finding::new(
+            let finding = Finding::new(
                 "SAS001",
-                document.range(start..first_line_end.max(start)),
+                document.range(at..first_line_end.max(at)),
                 if shown.is_empty() { "Syntax error".to_string() } else { format!("Syntax error at `{shown}`") },
                 "Check this statement and the one before it for a missing semicolon, quote or parenthesis.",
-            ));
+            );
+            found.push(Syntax { finding, start, end });
             continue;
         }
         let mut cursor = node.walk();
         let children: Vec<Node> = node.children(&mut cursor).collect();
         stack.extend(children.into_iter().rev());
+    }
+}
+
+/// Returns the first ERROR or MISSING node inside a node, or the node itself.
+fn first_error(node: Node) -> Node {
+    let mut cursor = node.walk();
+    let inside = node.children(&mut cursor).find(|child| child.has_error() || child.is_missing());
+    match inside {
+        Some(child) if child.is_error() || child.is_missing() => child,
+        Some(child) => first_error(child),
+        None => node,
     }
 }
 
@@ -237,10 +280,12 @@ pub fn code_actions(document: &Document, range: Range, diagnostics: &[Diagnostic
         let data = diagnostic.data.as_ref();
         let (title, edit) =
             if let Some(token) = data.and_then(|data| data.get("insert")).and_then(|value| value.as_str()) {
-                (
-                    format!("Insert `{token}`"),
-                    TextEdit::new(Range::new(diagnostic.range.start, diagnostic.range.start), token.to_string()),
-                )
+                // The token can be missing far from the reported range, at the position in `at`.
+                let at = data
+                    .and_then(|data| data.get("at"))
+                    .and_then(|at| Position::deserialize(at).ok())
+                    .unwrap_or(diagnostic.range.start);
+                (format!("Insert `{token}`"), TextEdit::new(Range::new(at, at), token.to_string()))
             } else if let Some(name) = data.and_then(|data| data.get("replace")).and_then(|value| value.as_str()) {
                 (format!("Change the %MEND name to {name}"), TextEdit::new(diagnostic.range, name.to_string()))
             } else {
