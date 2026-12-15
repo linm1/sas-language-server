@@ -251,8 +251,9 @@ fn resolves_autocall_macros_and_follows_settings() {
         json!({ "textDocument": { "uri": main_uri, "languageId": "sas", "version": 1, "text": text } }),
     );
     let diagnostics = client.diagnostics(&main_uri);
-    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
-    assert_eq!(diagnostics[0]["severity"], 3);
+    let codes: Vec<&str> = diagnostics.iter().map(|diagnostic| diagnostic["code"].as_str().unwrap()).collect();
+    assert_eq!(codes, ["SAS026", "SAS006"], "{diagnostics:?}");
+    assert!(diagnostics.iter().all(|diagnostic| diagnostic["severity"] == 3));
     let at = |line: u32| json!({ "textDocument": { "uri": main_uri }, "position": { "line": line, "character": 2 } });
     let definition = client.result("textDocument/definition", at(0));
     assert!(definition[0]["uri"].as_str().unwrap().ends_with("autocall/report.sas"));
@@ -262,7 +263,9 @@ fn resolves_autocall_macros_and_follows_settings() {
         "workspace/didChangeConfiguration",
         json!({ "settings": { "sasLanguageServer": { "autocall": [], "diagnostics": { "undefinedMacroVariables": false } } } }),
     );
-    assert!(client.diagnostics(&main_uri).is_empty());
+    let diagnostics = client.diagnostics(&main_uri);
+    assert!(diagnostics.iter().all(|diagnostic| diagnostic["code"] == "SAS026"), "{diagnostics:?}");
+    assert_eq!(diagnostics.len(), 2);
     assert_eq!(client.result("textDocument/definition", at(0)), Value::Null);
 
     client.result("shutdown", Value::Null);

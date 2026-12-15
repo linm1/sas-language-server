@@ -18,11 +18,13 @@ cargo test
 
 A tag that starts with `v` builds the server for x86_64 and aarch64 Linux, x86_64 and aarch64 macOS and x86_64 Windows, and `.github/workflows/release.yml` attaches one archive per platform to the GitHub release.
 
-`sas-language-server --version` prints the version and `--help` prints the usage text. Without `--mcp` the server speaks the Language Server Protocol, and `--stdio` is accepted for clients that pass it. `--mcp` and `--root <dir>` start the MCP server of [Agent mode](#agent-mode).
+`sas-language-server --version` prints the version and `--help` prints the usage text. Without `--mcp` the server speaks the Language Server Protocol, and `--stdio` is accepted for clients that pass it. `--mcp` and `--root <dir>` start the MCP server of [Agent mode](#agent-mode), and `check` [checks files](#checking-files).
 
 ```
 Usage: sas-language-server [--stdio]
-       sas-language-server --mcp [--root <dir>]...
+       sas-language-server --mcp [--root <dir>]... [--legacy-tools]
+       sas-language-server check [--root <dir>]... [--format text|json] [--fail-on error|warning] [--include-info] [FILE]...
+       sas-language-server check --hook claude|codex|copilot|antigravity [--root <dir>]...
 ```
 
 ## Features
@@ -77,6 +79,7 @@ The client sends the settings as initialization options and in `workspace/didCha
 |---|---|---|
 | `autocall` | `[]` | directories whose `.sas` files define autocall macros, without their subdirectories. A relative directory is resolved against the first workspace folder |
 | `macroVariables` | `[]` | names of macro variables that are defined outside the workspace, such as in an autoexec file |
+| `procedures` | `[]` | names of procedures that are not in the list of the server and are not reported as unknown |
 | `diagnostics.undefinedMacroVariables` | `true` | reports macro variables that no file of the workspace defines |
 | `diagnostics.unusedLocalMacroVariables` | `true` | marks `%LOCAL` macro variables that the macro does not use |
 
@@ -167,7 +170,7 @@ The semantic tokens of the server replace the colours of the TextMate grammars o
 
 ## Agent mode
 
-`sas-language-server --mcp` speaks the [Model Context Protocol](https://modelcontextprotocol.io/specification/2025-06-18) over standard input and output, with one JSON-RPC message per line. It offers 25 tools, one for each request of the language server and `sas_diagnostics` for the diagnostics that the server publishes. Each tool builds the parameters of its LSP request from its arguments and returns the result of the language server unchanged in `structuredContent.result` and as JSON text. `tools/list` describes the arguments of every tool.
+`sas-language-server --mcp` speaks the [Model Context Protocol](https://modelcontextprotocol.io/specification/2025-06-18) over standard input and output, with one JSON-RPC message per line. It lists 7 tools for agents, which count lines and columns from 1 and are described in [`docs/validation/CONTRACT.md`](docs/validation/CONTRACT.md): `validate_sas`, `diagnose`, `find_symbol`, `references`, `rename_edits`, `outline` and `explain_at`. Every path that they read is inside a workspace root. With `--legacy-tools` it also lists 25 tools, one for each request of the language server and `sas_diagnostics` for the diagnostics that the server publishes, and they can be called without the flag too. Each of the 25 tools builds the parameters of its LSP request from its arguments and returns the result of the language server unchanged in `structuredContent.result` and as JSON text. `tools/list` describes the arguments of every tool.
 
 | Tools | LSP requests |
 |---|---|
@@ -263,6 +266,12 @@ The transcripts in `docs/agent-mode/transcripts` record one headless session per
 
 Antigravity reads the configuration files of the workspace. Whether the MCP server definition of the VS Code extension reaches the agent of the Antigravity IDE is not stated in the [Antigravity documentation](https://antigravity.google/docs/mcp) and is not tested.
 
+## Checking files
+
+`sas-language-server check [FILE]...` reports the findings of files and exits with 0 without a finding at or above `--fail-on`, 1 with one and 2 for a usage error or a file that it cannot read. `check --hook <agent>` reads the hook input of a coding agent after an edit and reports the errors and warnings of the edited SAS files in the form that the agent expects. The rules, the output formats and the paths that are read are described in [`docs/validation/CONTRACT.md`](docs/validation/CONTRACT.md). The `procedures` setting names procedures that the SAS013 rule accepts in addition to its list.
+
+The hook configuration files are `.claude/settings.json`, `.codex/hooks.json`, `.github/hooks/sas-check.json` and `.agents/hooks.json`. Codex runs its hook after it is trusted with `/hooks`, as `.codex/config.toml` describes. Each command finds `sas-language-server` on the `PATH` and takes the current directory as the workspace root.
+
 ## Layout
 
 | File | Contents |
@@ -271,6 +280,7 @@ Antigravity reads the configuration files of the workspace. Whether the MCP serv
 | `src/server.rs` | capabilities, the initialize handshake, document synchronisation, background indexing, cancellation and the dispatch of requests |
 | `src/mcp/mod.rs` | the MCP mode, its JSON-RPC messages, `initialize` and `tools/call` |
 | `src/mcp/tools.rs` | the tools and the LSP parameters that each tool builds |
+| `src/mcp/agent.rs` | the 7 agent tools |
 | `src/mcp/arguments.rs` | the parameters of the tools, their schemas and the check of the arguments |
 | `src/mcp/session.rs` | one language server state per position encoding and the run of a tool call |
 | `src/mcp/documents.rs` | the files that the MCP mode reads again when they change on disk |
@@ -287,13 +297,17 @@ Antigravity reads the configuration files of the workspace. Whether the MCP serv
 | `src/inlay.rs` | inlay hints |
 | `src/structure.rs` | document symbols, folding ranges and selection ranges |
 | `src/links.rs` | document links |
-| `src/diagnostics.rs` | diagnostics and quick fixes |
+| `src/diagnostics.rs`, `src/diagnostics/rules.rs` | diagnostics, their rules and quick fixes |
+| `src/check.rs` | the `check` command and the hooks |
+| `src/validate.rs` | the findings as `check` and the agent tools report them, and the files that a check needs |
+| `src/roots.rs` | the workspace roots and the check that a path is inside them |
 | `src/semantic.rs` | semantic tokens |
 | `src/completion.rs`, `src/context.rs` | completion and the context of the cursor |
 | `src/hover.rs`, `src/signature.rs` | hover and signature help |
 | `src/formatting.rs` | the formatter |
 | `src/builtins.rs` | names and descriptions of built-in functions, CALL routines, procedures, statements, macro language elements, automatic macro variables and formats |
 | `tests/protocol.rs` | a session of requests on an in-memory connection |
+| `tests/check_cli.rs` | the `check` command and the hook input of each agent |
 | `tests/corpus.rs` | every feature at many positions of the probe programs and the external corpus, with UTF-8 and UTF-16 positions |
 | `tests/incremental.rs` | random edits through incremental parsing, compared with fresh parses |
 | `tests/mcp_parity.rs` | every tool in both encodings, compared with the response of the language server to the same request |

@@ -198,6 +198,7 @@ impl McpClient {
     fn start(root: &Path, encoding: Option<&'static str>) -> McpClient {
         let mut child = Command::new(env!("CARGO_BIN_EXE_sas-language-server"))
             .arg("--mcp")
+            .arg("--legacy-tools")
             .arg("--root")
             .arg(root)
             .env_remove("SAS_LANGUAGE_SERVER_SETTINGS")
@@ -928,7 +929,9 @@ fn the_coverage_guard_fails_for_a_provider_without_tools() {
 fn tools_list_offers_exactly_the_tools_of_the_capabilities() {
     let fixture = Fixture::new("tools-list");
     let mut mcp = McpClient::start(&fixture.root, None);
-    let tools = mcp.tools();
+    // The tools of the agent surface come first and have no LSP request.
+    let mut tools = mcp.tools();
+    tools.retain(|tool| tool["name"].as_str().is_some_and(|name| name.starts_with("sas_")));
     let names: Vec<&str> = tools.iter().map(|tool| tool["name"].as_str().unwrap_or("")).collect();
     assert_eq!(names, TOOLS);
     for tool in &tools {

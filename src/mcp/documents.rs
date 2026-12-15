@@ -5,56 +5,22 @@
 //! On Windows paths are compared without letter case. The first spelling of a path that the state meets is kept,
 //! and every later spelling of the same path is replaced by it, so a file has one URI.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use lsp_types::Url;
 
 use crate::document::Document;
 use crate::language::Dialect;
+use crate::roots::{self, Roots};
 use crate::server::Server;
-use crate::workspace::{read_symbols, source_files};
-
-/// The modification time and the length of a regular file at its last read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Stamp {
-    modified: Option<SystemTime>,
-    length: u64,
-}
+use crate::workspace::{Stamp, list_sources, parallel, read_symbols, spelling_key};
 
 /// Returns the stamp of a path, or nothing when it is not a regular file.
 fn stamp(path: &Path) -> Option<Stamp> {
-    let metadata = fs::metadata(path).ok().filter(|metadata| metadata.is_file())?;
-    Some(Stamp { modified: metadata.modified().ok(), length: metadata.len() })
-}
-
-/// Returns the key under which two spellings of the same path are equal. On Windows the key ignores letter case and
-/// the kind of slash. On other systems it is the path itself.
-fn spelling_key(path: &Path) -> OsString {
-    if cfg!(windows) {
-        let key: String = path.to_string_lossy().chars().map(simple_uppercase).map(slash_to_backslash).collect();
-        OsString::from(key)
-    } else {
-        path.as_os_str().to_os_string()
-    }
-}
-
-/// Returns the simple uppercase form of a character when it is one character, and the character otherwise. The
-/// mapping does not depend on the neighbouring characters.
-fn simple_uppercase(character: char) -> char {
-    let mut upper = character.to_uppercase();
-    match (upper.next(), upper.next()) {
-        (Some(single), None) => single,
-        _ => character,
-    }
-}
-
-/// Returns a backslash for a slash and the character otherwise.
-fn slash_to_backslash(character: char) -> char {
-    if character == '/' { '\\' } else { character }
+    fs::metadata(path).ok().filter(|metadata| metadata.is_file()).map(|metadata| Stamp::of(&metadata))
 }
 
 /// The stamps of the files that a language server state has read.
@@ -67,6 +33,8 @@ pub struct Documents {
     open: HashMap<Url, Option<Stamp>>,
     /// The first spelling of each path that the state met, by the key of `spelling_key`.
     spellings: HashMap<OsString, PathBuf>,
+    /// The number of refreshes that changed the index.
+    generation: u64,
 }
 
 impl Documents {
@@ -93,51 +61,84 @@ impl Documents {
         Ok(uri)
     }
 
-    /// Opens the file of a `file:` URI when it is a regular file. Any other URI is left alone.
-    pub fn open_uri(&mut self, server: &mut Server, uri: &str) {
+    /// Opens the file of a `file:` URI when it is a regular file inside the roots. A file of an autocall directory
+    /// outside the roots is not opened, because the index holds its definitions. Another path outside the roots is an
+    /// error, and any other URI is left alone.
+    pub fn open_uri(&mut self, server: &mut Server, uri: &str, roots: &Roots) -> Result<(), String> {
         let path = Url::parse(uri).ok().filter(|uri| uri.scheme() == "file").and_then(|uri| uri.to_file_path().ok());
-        if let Some(path) = path {
+        let Some(path) = path else { return Ok(()) };
+        if roots.contains(&path) {
             let _ = self.open(server, &path);
+            return Ok(());
         }
+        let parent = path.parent().map(spelling_key);
+        if server.autocall_directories().iter().any(|directory| parent == Some(spelling_key(directory))) {
+            return Ok(());
+        }
+        Err(roots::outside(uri))
     }
 
     /// Returns the first spelling of a path that the state met, and records the path as the first spelling when the
     /// state has not met it.
-    fn spelling(&mut self, path: &Path) -> PathBuf {
+    pub fn spelling(&mut self, path: &Path) -> PathBuf {
         self.spellings.entry(spelling_key(path)).or_insert_with(|| path.to_path_buf()).clone()
     }
 
     /// Indexes the source files that are new or changed and removes the indexed files that are gone. A file whose
-    /// content cannot be read is removed from the index and gets no stamp, so the next call reads it again.
-    fn refresh_index(&mut self, server: &mut Server) {
-        let mut paths = Vec::new();
+    /// content cannot be read is removed from the index and gets no stamp, so the next call reads it again. An open
+    /// document replaces its file, which is not indexed.
+    pub fn refresh_index(&mut self, server: &mut Server) {
+        let mut listed = Vec::new();
         for root in server.roots() {
-            paths.extend(source_files(root, true));
+            listed.extend(list_sources(root, true));
         }
         for directory in server.autocall_directories() {
-            paths.extend(source_files(directory, false));
+            listed.extend(list_sources(directory, false));
         }
-        let listed: BTreeSet<PathBuf> = paths.iter().map(|path| self.spelling(path)).collect();
-        let encoding = server.workspace().encoding;
-        let mut current = HashMap::new();
-        for path in listed {
-            let Some(found) = stamp(&path) else { continue };
-            if self.indexed.get(&path) == Some(&found) {
-                current.insert(path, found);
+        let mut current = HashMap::with_capacity(listed.len());
+        let mut changed = Vec::new();
+        for (path, found) in listed {
+            let path = if self.indexed.contains_key(&path) { path } else { self.spelling(&path) };
+            if !server.workspace().open.is_empty()
+                && Url::from_file_path(&path).is_ok_and(|uri| server.workspace().open.contains_key(&uri))
+            {
                 continue;
             }
-            match read_symbols(&path, encoding) {
+            if self.indexed.get(&path) == Some(&found) {
+                current.insert(path, found);
+            } else if current.insert(path.clone(), found).is_none() {
+                changed.push(path);
+            }
+        }
+        let encoding = server.workspace().encoding;
+        for (path, read) in changed.iter().zip(parallel(&changed, |path| read_symbols(path, encoding))) {
+            match read {
                 Some((uri, symbols)) => {
                     server.workspace_mut().indexed.insert(uri, symbols);
-                    current.insert(path, found);
                 }
-                None => forget_indexed(server, &path),
+                None => {
+                    current.remove(path);
+                    forget_indexed(server, path);
+                }
             }
         }
         for path in self.indexed.keys().filter(|path| !current.contains_key(*path)) {
             forget_indexed(server, path);
         }
+        if self.indexed != current {
+            self.generation += 1;
+        }
         self.indexed = current;
+    }
+
+    /// Returns a number that grows with every refresh that changes the index.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Returns the files of the last refresh of the index.
+    pub fn indexed_files(&self) -> impl Iterator<Item = &PathBuf> {
+        self.indexed.keys()
     }
 
     /// Reads the open documents whose files changed or whose last read failed, and closes those whose files are

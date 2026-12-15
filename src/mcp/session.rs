@@ -1,15 +1,18 @@
 //! Runs tool calls on one language server state per position encoding.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use lsp_server::{Request, RequestId};
 use lsp_types::Url;
 use serde_json::Value;
 
+use super::agent::Validated;
 use super::arguments::{self, Arguments, ENCODINGS};
 use super::documents::Documents;
 use super::tools::Tool;
 use crate::diagnostics;
+use crate::roots::{self, Roots};
 use crate::server::Server;
 use crate::settings::Settings;
 use crate::text::Encoding;
@@ -18,28 +21,57 @@ use crate::text::Encoding;
 const LINE_ARGUMENTS: [&str; 3] = ["line", "start_line", "end_line"];
 
 /// A language server state and the stamps of the files that it has read.
-struct State {
-    server: Server,
-    documents: Documents,
+pub(super) struct State {
+    pub(super) server: Server,
+    pub(super) documents: Documents,
 }
 
 /// The states of the MCP server, created at the first call in each encoding.
 pub struct Session {
-    roots: Vec<PathBuf>,
+    pub(super) roots: Roots,
     settings: Settings,
+    legacy_tools: bool,
     states: Vec<(Encoding, State)>,
+    /// The state of validate_sas and diagnose, which holds the index of the workspace and no open documents.
+    validator: Option<State>,
+    /// The files that validate_sas read, with their results, by path.
+    pub(super) validated: HashMap<PathBuf, Validated>,
     next_request: i32,
 }
 
 impl Session {
     /// Creates a session without states. `roots` is not empty and its first root is the base of relative files.
-    pub fn new(roots: Vec<PathBuf>, settings: Settings) -> Session {
-        Session { roots, settings, states: Vec::new(), next_request: 0 }
+    pub fn new(roots: Vec<PathBuf>, settings: Settings, legacy_tools: bool) -> Session {
+        let roots = Roots::new(&roots);
+        let validated = HashMap::new();
+        Session { roots, settings, legacy_tools, states: Vec::new(), validator: None, validated, next_request: 0 }
+    }
+
+    /// Returns true when `tools/list` lists the tools of the language server too.
+    pub fn legacy_tools(&self) -> bool {
+        self.legacy_tools
+    }
+
+    /// Returns the settings.
+    pub(super) fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// Returns the state of the validator and creates it when it does not exist.
+    pub(super) fn validator(&mut self) -> &mut State {
+        self.validator.get_or_insert_with(|| {
+            let roots = self.roots.directories().to_vec();
+            let server = Server::for_agent(roots, self.settings.clone(), Encoding::Utf16);
+            State { server, documents: Documents::default() }
+        })
     }
 
     /// Runs a tool and returns the value for `structuredContent.result`, or the text of a failed call.
     pub fn call(&mut self, tool: &Tool, arguments: &serde_json::Map<String, Value>) -> Result<Value, String> {
         let arguments = arguments::check(&tool.params(), arguments)?;
+        if let Some(agent) = tool.agent() {
+            return self.agent_call(agent, &arguments);
+        }
         let encoding = match arguments.get("encoding").and_then(Value::as_str) {
             Some(name) if name == ENCODINGS[1] => Encoding::Utf8,
             _ => Encoding::Utf16,
@@ -48,12 +80,12 @@ impl Session {
             Some(text) => Some(self.resolve(text)?),
             None => None,
         };
-        self.next_request += 1;
-        let id = RequestId::from(self.next_request);
+        let id = self.next_id();
+        let roots = self.roots.clone();
         let state = self.state(encoding);
         state.documents.refresh(&mut state.server);
         if let Some(uri) = arguments.get("item").and_then(|item| item.get("uri")).and_then(Value::as_str) {
-            state.documents.open_uri(&mut state.server, uri);
+            state.documents.open_uri(&mut state.server, uri, &roots)?;
         }
         let Some(path) = file else { return state.request(tool, &arguments, "", id) };
         let uri = state.documents.open(&mut state.server, &path)?;
@@ -64,28 +96,38 @@ impl Session {
         }
     }
 
-    /// Returns the absolute path of a `file` argument. A relative path is joined to the first root without resolving
-    /// any component.
-    fn resolve(&self, file: &str) -> Result<PathBuf, String> {
-        if file.starts_with("file:") {
-            return Url::parse(file)
+    pub(super) fn next_id(&mut self) -> RequestId {
+        self.next_request += 1;
+        RequestId::from(self.next_request)
+    }
+
+    /// Returns the absolute path of a `file` argument, which has to be inside a root. A relative path is joined to the
+    /// first root without resolving any component.
+    pub(super) fn resolve(&self, file: &str) -> Result<PathBuf, String> {
+        let path = if file.starts_with("file:") {
+            Url::parse(file)
                 .ok()
                 .and_then(|uri| uri.to_file_path().ok())
-                .ok_or_else(|| format!("Invalid arguments: `file` is not a file: URI of a path: {file}"));
+                .ok_or_else(|| format!("Invalid arguments: `file` is not a file: URI of a path: {file}"))?
+        } else {
+            match self.roots.directories().first() {
+                Some(root) if Path::new(file).is_relative() => root.join(file),
+                _ => PathBuf::from(file),
+            }
+        };
+        if !self.roots.contains(&path) {
+            return Err(roots::outside(file));
         }
-        let path = Path::new(file);
-        Ok(match self.roots.first() {
-            Some(root) if path.is_relative() => root.join(path),
-            _ => path.to_path_buf(),
-        })
+        Ok(path)
     }
 
     /// Returns the state of an encoding and creates it when it does not exist.
-    fn state(&mut self, encoding: Encoding) -> &mut State {
+    pub(super) fn state(&mut self, encoding: Encoding) -> &mut State {
         let index = match self.states.iter().position(|(existing, _)| *existing == encoding) {
             Some(index) => index,
             None => {
-                let server = Server::for_agent(self.roots.clone(), self.settings.clone(), encoding);
+                let roots = self.roots.directories().to_vec();
+                let server = Server::for_agent(roots, self.settings.clone(), encoding);
                 self.states.push((encoding, State { server, documents: Documents::default() }));
                 self.states.len() - 1
             }
@@ -96,7 +138,7 @@ impl Session {
 
 impl State {
     /// Fails when a line argument is at or after the line count of the open document.
-    fn check_lines(&self, uri: &Url, path: &Path, arguments: &Arguments) -> Result<(), String> {
+    pub(super) fn check_lines(&self, uri: &Url, path: &Path, arguments: &Arguments) -> Result<(), String> {
         let Some(document) = self.server.workspace().open.get(uri) else { return Ok(()) };
         let count = document.lines.line_count() as u64;
         for name in LINE_ARGUMENTS {

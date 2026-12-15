@@ -29,11 +29,15 @@ The words MUST, SHOULD and MAY in quotations are those of the cited documents. E
 
 ```
 sas-language-server [--stdio]
-sas-language-server --mcp [--root <dir>]...
+sas-language-server --mcp [--root <dir>]... [--legacy-tools]
+sas-language-server check [--root <dir>]... [--format text|json] [--fail-on error|warning] [--include-info] [FILE]...
+sas-language-server check --hook claude|codex|copilot|antigravity [--root <dir>]...
 ```
 
 - Without `--mcp` the executable behaves as it does today. It speaks the Language Server Protocol, and `--stdio` is accepted and changes nothing.
 - `--mcp` makes the executable speak MCP on standard input and output as described in section 2.
+- `check` and its arguments are described in `docs/validation/CONTRACT.md`.
+- `--legacy-tools` lists the tools of section 3 in `tools/list` in addition to the tools of section 2.4. Without `--mcp` it is a usage error.
 - `--root <dir>` names a workspace root of the MCP server. It can be given more than once. The first root is the base of relative `file` arguments.
 - A relative root is made absolute against the current directory with `std::path::absolute`. The path is not canonicalised, so a Windows path keeps its drive letter as written and never gets a `\\?\` prefix. `--root .` is the current directory.
 - Without `--root` the only root is the current directory.
@@ -43,16 +47,25 @@ sas-language-server --mcp [--root <dir>]...
 
 ```
 Usage: sas-language-server [--stdio]
-       sas-language-server --mcp [--root <dir>]...
+       sas-language-server --mcp [--root <dir>]... [--legacy-tools]
+       sas-language-server check [--root <dir>]... [--format text|json] [--fail-on error|warning] [--include-info] [FILE]...
+       sas-language-server check --hook claude|codex|copilot|antigravity [--root <dir>]...
 
-Runs the SAS, DS2 and CASL language server on standard input and output.
+Runs the SAS, DS2 and CASL language server on standard input and output, or checks files.
 
 Options:
   --stdio         Speak the Language Server Protocol. This is the default.
   --mcp           Speak the Model Context Protocol and offer the features of the server as tools.
-  --root <dir>    A workspace folder of the MCP server. The default is the current directory.
+  --root <dir>    A workspace folder of the MCP server or of check. The default is the current directory.
+  --legacy-tools  List the 25 sas_* tools of the MCP server in addition to its agent tools.
+  check           Check files and exit with 0 without findings, 1 with findings and 2 when a file cannot be checked.
+  --format        The output of check, text by default.
+  --fail-on       The lowest severity that makes check exit with 1, warning by default.
+  --include-info  Report information and hints too.
+  --hook <agent>  Check the files that the hook input of an agent on standard input names.
   --version       Print the version.
   --help          Print this text.
+
 ```
 
 ## 2. MCP protocol
@@ -109,11 +122,11 @@ When `params.protocolVersion` is one of the accepted versions, the response echo
 }
 ```
 
-The `instructions` text tells the agent that lines and characters are 0-based, that `encoding` selects UTF-16 or UTF-8 positions, and that no tool changes files. Tests check only that it is a non-empty string. `capabilities` has the key `tools` and no other key, and `tools` is the empty object.
+The `instructions` text tells the agent to call `validate_sas` after it writes a program, which tools count lines and columns from 1 and which count from 0, that `encoding` selects UTF-16 or UTF-8 positions of the `sas_*` tools, and that no tool changes files. Tests check only that it is a non-empty string. `capabilities` has the key `tools` and no other key, and `tools` is the empty object.
 
 ### 2.4 tools/list
 
-The result is `{"tools":[...]}` with the 25 tools of section 3 in the order of the table in section 3.2 and no `nextCursor`. A `params.cursor` is ignored. Each tool object has these keys.
+The result is `{"tools":[...]}` and no `nextCursor`. It holds the 7 tools `validate_sas`, `diagnose`, `find_symbol`, `references`, `rename_edits`, `outline` and `explain_at`, whose arguments and results `docs/validation/CONTRACT.md` describes. With `--legacy-tools` the 25 tools of section 3 follow them in the order of the table in section 3.2. The 25 tools can be called with or without the flag. A `params.cursor` is ignored. Each tool object has these keys.
 
 - `name`, the name in the table.
 - `title`, a short human readable name.
@@ -128,7 +141,7 @@ No tool has an `outputSchema`.
 The request has `params.name` and `params.arguments`. A missing `arguments` is the empty object.
 
 - A `params` that is not an object, a `params.name` that is missing or not a string, or an `arguments` that is not an object gives error -32602 with a message that starts with `Invalid params`.
-- A `params.name` that is not one of the 25 tool names gives error -32602 with the message `Unknown tool: <name>`, as in the error example of the tools page.
+- A `params.name` that is not one of the 32 tool names gives error -32602 with the message `Unknown tool: <name>`, as in the error example of the tools page.
 - Every other outcome is a result with `isError`. This follows the tools page, where invalid input data is a tool execution error, and the 2025-11-25 changelog, which states that "input validation errors should be returned as Tool Execution Errors rather than Protocol Errors to enable model self-correction".
 
 A successful call returns this result.
@@ -222,7 +235,7 @@ The MCP server keeps one language server state per encoding. The state for an en
 - A relative path is joined to the first root. The join is lexical. No component is resolved and no symbolic link is followed.
 - U is `Url::from_file_path` of the resulting absolute path. Parity tests build the URI of the LSP session with `Url::from_file_path` of the same absolute path. Tests use paths without `.` and `..` components. The URI of a path with such components is not specified.
 - On Windows, paths are compared without letter case, as the file system does. Each character is mapped on its own to its simple uppercase form when that form is one character, and kept otherwise, with no rule that depends on the neighbouring characters. So `AΣ-.sas` and `aσ-.sas` are the same path. The server keeps the first spelling of each file path that it meets, in the listing of a root or in a `file` or `item.uri` argument, and uses the URI of that spelling for every later spelling of the same path. A file therefore has one URI in the state and in every result except the targets of `sas_document_links`, whatever letter case the agent or a root uses for it or for its drive letter. On other systems paths are compared with letter case. A document link target is built by the LSP server from the text of the `%include` and the directory of the document, as in LSP mode, so it keeps the letter case of the `%include` text.
-- A file outside every root is allowed. It is loaded as in 4.3 and its results come from the same workspace.
+- Every path has to be inside a root after `..`, symbolic links and junctions are resolved. A `file` or `item.uri` outside every root is a tool error with the text `Path is outside the workspace roots: <path as given>`, whether the file exists or not. An `item.uri` of a file in an autocall directory is accepted, and the file is not opened.
 - The dialect comes from the extension. `.ds2` is DS2, `.casl` is CASL, and every other extension is SAS, compared without letter case.
 
 ### 4.3 Loading and refreshing
@@ -230,8 +243,8 @@ The MCP server keeps one language server state per encoding. The state for an en
 Before it answers a `tools/call`, the server brings its state for the encoding of the call up to date with the disk.
 
 1. At the first call in an encoding the server reads every `.sas`, `.ds2` and `.casl` file below each root, skipping hidden directories and `node_modules`, `target`, `build` and `dist` as the LSP server does, and every such file directly in each autocall directory. This happens synchronously within that call.
-2. At every later call the server lists the same files again. It reads a file that is new or whose modification time or length differs from the last read, and it removes a file that no longer exists.
-3. At every call the server also checks each open document of the state, inside or outside the roots. An open document whose file has a different modification time or length than at its last read is read again and replaces the open document. When that read fails, the open document keeps its previous text, no stamp is recorded, and the next call tries again. An open document whose file no longer exists is closed and removed from the state.
+2. At every later call the server lists the same files again. It reads a file that is new or whose modification time or length, as the listing of its directory reports them, differs from the last read, and it removes a file that no longer exists.
+3. At every call the server also checks each open document of the state. An open document whose file has a different modification time or length than at its last read is read again and replaces the open document. When that read fails, the open document keeps its previous text, no stamp is recorded, and the next call tries again. An open document whose file no longer exists is closed and removed from the state.
 4. The file of the `file` argument, or of `item.uri` for the call hierarchy tools, is read when the server has not read it yet or when its modification time or length differs from the last read. It then becomes an open document of the state, as after `textDocument/didOpen` with the text of the file. A file stays open in the state for the rest of the process unless it is deleted.
 5. A file whose metadata can be read but whose content cannot be read is treated as not read. Its stamp is not recorded, so the next call tries to read it again.
 6. File bytes are decoded as UTF-8, and an invalid byte sequence becomes U+FFFD, as the LSP server does for files on disk.
@@ -367,13 +380,12 @@ Section 6 covers positions outside the document, where the MCP server answers wi
 
 ### 8.3 Other required tests
 
-- The 25 tool names of `tools/list` equal the table of section 3.2, and every `inputSchema` has `"type": "object"`.
+- The 25 `sas_*` tool names of `tools/list --legacy-tools` equal the table of section 3.2, and every `inputSchema` has `"type": "object"`.
 - The coverage guard serialises `Server::capabilities(Encoding::Utf16)` to JSON. For every key that ends with `Provider` and is not null, a hand-written map in the test names the tools of that provider, and the test fails for a key that the map does not contain or whose tools are missing from `tools/list`. The map is `hoverProvider` to `sas_hover`, `completionProvider` to `sas_completion`, `signatureHelpProvider` to `sas_signature_help`, `definitionProvider` to `sas_definition`, `referencesProvider` to `sas_references`, `documentHighlightProvider` to `sas_document_highlight`, `documentSymbolProvider` to `sas_document_symbols`, `documentLinkProvider` to `sas_document_links`, `workspaceSymbolProvider` to `sas_workspace_symbols`, `codeActionProvider` to `sas_code_actions`, `documentFormattingProvider` to `sas_format_document`, `documentRangeFormattingProvider` to `sas_format_range`, `documentOnTypeFormattingProvider` to `sas_format_on_type`, `renameProvider` to `sas_rename`, `foldingRangeProvider` to `sas_folding_ranges`, `selectionRangeProvider` to `sas_selection_ranges`, `callHierarchyProvider` to `sas_prepare_call_hierarchy`, `sas_incoming_calls` and `sas_outgoing_calls`, `inlayHintProvider` to `sas_inlay_hints`, and `semanticTokensProvider` to `sas_semantic_tokens`. The guard also requires `sas_semantic_tokens_delta` when `semanticTokensProvider.full.delta` is true, `sas_semantic_tokens_range` when `semanticTokensProvider.range` is true, and `sas_prepare_rename` when `renameProvider.prepareProvider` is true. `sas_diagnostics` is required unconditionally.
 - Cross-file refresh. After a definition call in `main.sas`, the test inserts a line `* moved;` at the start of `macros.sas` and calls `sas_definition` at the same position again. The location moves down by one line.
 - Cross-file refresh of an open document. The test first calls `sas_document_symbols` on `macros.sas`, so that it is open, and then repeats the previous test. The location moves down by one line.
-- Refresh of an open file outside the root. The test calls a tool on a file outside the root, appends a line to it, and calls `sas_document_symbols` on it again. The result reflects the new text.
 - A new file. The test writes a third file `extra.sas` containing `%report(x)` into the root after the first call. `sas_references` on `REPORT` then contains a location in `extra.sas`.
-- A file outside the root. A copy of `main.sas` in another temporary directory, named by its absolute path, gives a `sas_definition` result in `macros.sas` of the root.
+- A file outside the root. An absolute path, a relative path with `..`, a `file:` URI, a percent-encoded `%2e%2e` and a path through a junction or symbolic link give the error of section 4.2, with the same text whether the file exists or not.
 - A relative `file` and a `file:` URI give the same result as the absolute path.
 - No file changes, as in section 3.5.
 - Every row of section 6.

@@ -18,14 +18,22 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 
 const USAGE: &str = "\
 Usage: sas-language-server [--stdio]
-       sas-language-server --mcp [--root <dir>]...
+       sas-language-server --mcp [--root <dir>]... [--legacy-tools]
+       sas-language-server check [--root <dir>]... [--format text|json] [--fail-on error|warning] [--include-info] [FILE]...
+       sas-language-server check --hook claude|codex|copilot|antigravity [--root <dir>]...
 
-Runs the SAS, DS2 and CASL language server on standard input and output.
+Runs the SAS, DS2 and CASL language server on standard input and output, or checks files.
 
 Options:
   --stdio         Speak the Language Server Protocol. This is the default.
   --mcp           Speak the Model Context Protocol and offer the features of the server as tools.
-  --root <dir>    A workspace folder of the MCP server. The default is the current directory.
+  --root <dir>    A workspace folder of the MCP server or of check. The default is the current directory.
+  --legacy-tools  List the 25 sas_* tools of the MCP server in addition to its agent tools.
+  check           Check files and exit with 0 without findings, 1 with findings and 2 when a file cannot be checked.
+  --format        The output of check, text by default.
+  --fail-on       The lowest severity that makes check exit with 1, warning by default.
+  --include-info  Report information and hints too.
+  --hook <agent>  Check the files that the hook input of an agent on standard input names.
   --version       Print the version.
   --help          Print this text.";
 
@@ -51,6 +59,10 @@ data bad;
   y = (1 + 2;
 run;
 ";
+
+/// The tools that `tools/list` lists without `--legacy-tools`.
+const AGENT_TOOLS: [&str; 7] =
+    ["validate_sas", "diagnose", "find_symbol", "references", "rename_edits", "outline", "explain_at"];
 
 const TOOLS: [&str; 25] = [
     "sas_hover",
@@ -410,7 +422,8 @@ fn rejects_invalid_argument_combinations_with_exit_code_2() {
     let root_text = root.to_string_lossy().into_owned();
     let file_text = file.to_string_lossy().into_owned();
     let missing_text = missing.to_string_lossy().into_owned();
-    let cases: [Vec<&str>; 7] = [
+    let cases: [Vec<&str>; 8] = [
+        vec!["--legacy-tools"],
         vec!["--root", &root_text],
         vec!["--stdio", "--root", &root_text],
         vec!["--mcp", "--stdio"],
@@ -602,15 +615,35 @@ fn writes_only_json_rpc_to_standard_output_with_debug_logs() {
 }
 
 #[test]
-fn lists_the_25_tools() {
-    let root = temporary_directory("tools-list");
+fn lists_the_7_tools_of_the_agent_surface() {
+    let root = temporary_directory("agent-tools-list");
     let mut mcp = Mcp::start(&[&root]);
+    let result = mcp.result("tools/list", json!({}));
+    let tools = result["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect();
+    assert_eq!(names, AGENT_TOOLS);
+    for tool in tools {
+        assert_eq!(tool["annotations"]["readOnlyHint"], true, "{tool}");
+        assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
+        check_schema_keywords(tool["name"].as_str().unwrap(), &tool["inputSchema"]);
+        assert!(tool["inputSchema"]["properties"].get("encoding").is_none(), "{tool}");
+    }
+    mcp.finish();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn lists_the_25_tools_with_the_legacy_flag() {
+    let root = temporary_directory("tools-list");
+    let arguments = ["--mcp", "--legacy-tools", "--root", &root.to_string_lossy()].map(str::to_string);
+    let mut mcp = Mcp::spawn(&arguments, &[], None);
     // tools/list is answered without initialize, and a cursor is ignored.
     let result = mcp.result("tools/list", json!({ "cursor": "anything" }));
     assert!(result.get("nextCursor").is_none(), "{result}");
     let tools = result["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect();
-    assert_eq!(names, TOOLS);
+    assert_eq!(names, AGENT_TOOLS.iter().chain(&TOOLS).copied().collect::<Vec<_>>());
+    let tools = &tools[AGENT_TOOLS.len()..];
     for (index, tool) in tools.iter().enumerate() {
         let name = TOOLS[index];
         assert!(!tool["title"].as_str().expect("title").trim().is_empty(), "{name}");
@@ -1223,26 +1256,76 @@ fn sees_a_new_file_and_a_deleted_file() {
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Makes `link` in a directory a junction, or a symbolic link on other systems, that points to another directory.
+fn link_directory(link: &Path, target: &Path) {
+    #[cfg(windows)]
+    {
+        let status =
+            Command::new("cmd").args(["/c", "mklink", "/J"]).arg(link).arg(target).stdout(Stdio::null()).status();
+        assert!(status.unwrap().success(), "mklink failed");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
 #[test]
-fn serves_and_refreshes_a_file_outside_the_root() {
+fn refuses_every_path_outside_the_roots() {
     let root = fixtures("outside-root");
     let outside = temporary_directory("outside-root-other");
-    let copy = outside.join("main.sas");
-    fs::write(&copy, MAIN).unwrap();
-    let macros = root.join("macros.sas");
+    let name = outside.file_name().unwrap().to_string_lossy().into_owned();
+    let existing = outside.join("main.sas");
+    fs::write(&existing, "%macro Secret;\n%mend Secret;\n").unwrap();
+    link_directory(&root.join("link"), &outside);
+    // Each entry is a path of an existing file and one of a file that does not exist.
+    let paths = [
+        existing.to_string_lossy().into_owned(),
+        outside.join("missing.sas").to_string_lossy().into_owned(),
+        format!("../{name}/main.sas"),
+        format!("../{name}/missing.sas"),
+        uri(&existing),
+        uri(&outside.join("missing.sas")),
+        format!("{}/%2e%2e/{name}/main.sas", uri(&root)),
+        format!("{}/%2e%2e/{name}/missing.sas", uri(&root)),
+        "link/main.sas".to_string(),
+        "link/missing.sas".to_string(),
+    ];
     let mut mcp = Mcp::start(&[&root]);
-    for (encoding, index) in ENCODINGS {
-        let name = [(17, 23), (20, 26)][index];
-        let column = [12, 15][index];
-        let definition = mcp.ok("sas_definition", at(&copy, 8, column, encoding));
-        assert_eq!(definition, json!([location(&macros, (0, name.0), (0, name.1))]), "{encoding}");
+    for path in &paths {
+        let at = json!({ "file": path, "line": 1, "column": 1 });
+        let calls = [
+            ("validate_sas", json!({ "file": path })),
+            ("validate_sas", json!({ "code": "data a; run;", "context_file": path })),
+            ("diagnose", json!({ "file": path })),
+            ("outline", json!({ "file": path })),
+            ("references", at.clone()),
+            ("explain_at", at.clone()),
+            ("find_symbol", at),
+            ("sas_document_symbols", json!({ "file": path })),
+            ("sas_diagnostics", json!({ "file": path })),
+        ];
+        for (tool, arguments) in calls {
+            assert_eq!(mcp.error(tool, arguments), format!("Path is outside the workspace roots: {path}"), "{tool}");
+        }
     }
-    let before = mcp.ok("sas_document_symbols", json!({ "file": copy.to_string_lossy() }));
-    assert!(!before.to_string().to_lowercase().contains("appended"));
-    fs::write(&copy, format!("{MAIN}%macro Appended;\n%mend Appended;\n")).unwrap();
-    let after = mcp.ok("sas_document_symbols", json!({ "file": copy.to_string_lossy() }));
-    assert!(after.to_string().to_lowercase().contains("appended"), "{after}");
+    // The URI of a call hierarchy item is confined too.
+    for path in [&existing, &outside.join("missing.sas"), &root.join("link").join("main.sas")] {
+        let item = json!({
+            "name": "%Secret", "kind": 12, "uri": uri(path),
+            "range": range((0, 0), (0, 1)), "selectionRange": range((0, 0), (0, 1)),
+        });
+        for tool in ["sas_incoming_calls", "sas_outgoing_calls"] {
+            let message = mcp.error(tool, json!({ "item": item.clone() }));
+            assert_eq!(message, format!("Path is outside the workspace roots: {}", uri(path)), "{tool}");
+        }
+    }
+    // Nothing of the outside directory is indexed, also not through the link.
+    let symbols = mcp.ok("sas_workspace_symbols", json!({ "query": "Secret" }));
+    assert_eq!(symbols, json!([]));
+    let diagnosed = mcp.ok("diagnose", json!({}));
+    assert!(!diagnosed.to_string().contains("link"), "{diagnosed}");
     mcp.finish();
+    // The link goes first, so that removing the root does not reach the files that it points to.
+    fs::remove_dir(root.join("link")).or_else(|_| fs::remove_file(root.join("link"))).unwrap();
     fs::remove_dir_all(root).unwrap();
     fs::remove_dir_all(outside).unwrap();
 }
@@ -1630,8 +1713,10 @@ fn lock_file(path: &Path) -> fs::File {
 #[test]
 fn reads_again_an_open_document_whose_reload_failed() {
     let root = fixtures("reload-failure-root");
-    let outside = temporary_directory("reload-failure-outside");
-    let other = outside.join("other.sas");
+    // A hidden directory is not indexed, so only the open document knows the file.
+    let hidden = root.join(".hidden");
+    fs::create_dir(&hidden).unwrap();
+    let other = hidden.join("other.sas");
     fs::write(&other, "%macro First;\n%mend First;\n").unwrap();
     let names = |symbols: &Value| -> Vec<String> {
         symbols.as_array().unwrap().iter().map(|symbol| symbol["name"].as_str().unwrap_or("").to_lowercase()).collect()
@@ -1662,7 +1747,6 @@ fn reads_again_an_open_document_whose_reload_failed() {
     assert!(names(&symbols).contains(&"%second".to_string()), "the open document was not read again: {symbols}");
     mcp.finish();
     fs::remove_dir_all(root).unwrap();
-    fs::remove_dir_all(outside).unwrap();
 }
 
 #[cfg(windows)]

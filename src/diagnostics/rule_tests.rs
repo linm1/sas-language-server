@@ -1,0 +1,381 @@
+//! Positive and negative programs for every rule of `docs/validation/CONTRACT.md`.
+
+use std::fs;
+
+use lsp_types::{CodeActionOrCommand, NumberOrString, Position, Range, Url};
+
+use super::{Finding, code_actions, diagnostics, findings};
+use crate::document::Document;
+use crate::language::Dialect;
+use crate::roots::Roots;
+use crate::text::Encoding;
+use crate::workspace::Workspace;
+
+fn parse(uri: &str, text: &str) -> Document {
+    let uri = Url::parse(uri).unwrap();
+    Document::new(uri, Dialect::Sas, 1, text.to_string(), Encoding::Utf16)
+}
+
+/// The findings of one rule in a program, checked in a workspace that holds other files.
+fn found_in(others: &[&str], text: &str, rule: &str) -> Vec<Finding> {
+    let mut workspace = Workspace::default();
+    for (index, other) in others.iter().enumerate() {
+        let document = parse(&format!("file:///other{index}.sas"), other);
+        workspace.indexed.insert(document.uri, document.symbols);
+    }
+    let document = parse("file:///a.sas", text);
+    findings(&workspace, &document).into_iter().filter(|finding| finding.rule == rule).collect()
+}
+
+fn found(text: &str, rule: &str) -> Vec<Finding> {
+    found_in(&[], text, rule)
+}
+
+/// The 1-based lines and columns of the findings of a rule.
+fn at(text: &str, rule: &str) -> Vec<(u32, u32)> {
+    found(text, rule).iter().map(|f| (f.range.start.line + 1, f.range.start.character + 1)).collect()
+}
+
+fn count(text: &str, rule: &str) -> usize {
+    found(text, rule).len()
+}
+
+fn none(programs: &[&str], rule: &str) {
+    for program in programs {
+        let found = found(program, rule);
+        assert!(found.is_empty(), "{rule} in {program:?}: {:?}", found.iter().map(|f| &f.message).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn every_finding_has_a_rule_id_a_hint_and_the_id_as_the_lsp_code() {
+    let document = parse("file:///a.sas", "%macro a;\n%mend b;\ndata x;\n  y = (1 + 2;\nrun;\n");
+    let workspace = Workspace::default();
+    let all = findings(&workspace, &document);
+    assert!(all.iter().all(|finding| finding.rule.starts_with("SAS") && !finding.hint.is_empty()), "{all:?}");
+    let published = diagnostics(&workspace, &document);
+    assert_eq!(published.len(), all.len());
+    for (diagnostic, finding) in published.iter().zip(&all) {
+        assert_eq!(diagnostic.code, Some(NumberOrString::String(finding.rule.to_string())));
+        assert_eq!(diagnostic.severity, Some(finding.severity()));
+    }
+    let actions = code_actions(&document, Range::new(Position::new(0, 0), Position::new(9, 0)), &published);
+    let titles: Vec<&str> = actions
+        .iter()
+        .filter_map(|a| match a {
+            CodeActionOrCommand::CodeAction(a) => Some(a.title.as_str()),
+            CodeActionOrCommand::Command(_) => None,
+        })
+        .collect();
+    assert_eq!(titles, ["Change the %MEND name to a", "Insert `)`"]);
+}
+
+#[test]
+fn a_document_publishes_at_most_200_diagnostics() {
+    let text = "data a; goto x; run;\n".repeat(250);
+    let document = parse("file:///a.sas", &text);
+    assert_eq!(diagnostics(&Workspace::default(), &document).len(), 200);
+}
+
+#[test]
+fn sas001_to_sas005_existing_checks() {
+    assert_eq!(count("data a;\n  x = 'a' +* ;\nrun;\n) ) );\n", "SAS001").min(1), 1);
+    assert_eq!(at("data a;\n  x = (1 + 2;\nrun;\n", "SAS002"), [(2, 13)]);
+    assert_eq!(count("%if 1 %then %do;\n", "SAS002"), 1);
+    assert_eq!(at("%macro report(ds);\n  %put x;\n", "SAS003"), [(1, 1)]);
+    assert_eq!(count("%macro a;\n%mend b;\n", "SAS004"), 1);
+    assert_eq!(count("data x;\n  goto nowhere;\nrun;\n", "SAS005"), 1);
+    none(&["data x;\n  goto done;\n  done: return;\nrun;\n", "data x;\n  goto lbl;\n  %lbls;\nrun;\n"], "SAS005");
+}
+
+#[test]
+fn sas006_and_sas007_existing_checks() {
+    assert_eq!(count("%put &missing;\n", "SAS006"), 1);
+    assert!(found_in(&["%let missing = 1;\n"], "%put &missing;\n", "SAS006").is_empty());
+    assert_eq!(count("%macro m; %local unused; %mend;\n", "SAS007"), 1);
+}
+
+#[test]
+fn sas010_proc_sort_without_by_or_key() {
+    assert_eq!(at("proc sort data=adam.adsl out=a;\nrun;\n", "SAS010"), [(1, 6)]);
+    assert_eq!(count("PROC SORT data=a nodupkey; where x = 1; run;\n", "SAS010"), 1);
+    none(
+        &[
+            "proc sort data=a; by usubjid descending aval; run;\n",
+            "proc sort data=a; key x / descending; run;\n",
+            "proc sort data=a; KEY x; run;\n",
+            "proc sort data=a; &bystmt; run;\n",
+            "proc sort data=a; %sortkeys; run;\n",
+            "proc sort data=a; %if &x %then %do; by y; %end; run;\n",
+            "proc sort data=a; %include 'by.sas'; run;\n",
+            "%macro s; proc sort data=a; by x; run; %mend;\n",
+        ],
+        "SAS010",
+    );
+}
+
+#[test]
+fn sas011_end_without_do() {
+    assert_eq!(at("data a; run;\n%end;\n", "SAS011"), [(2, 1)]);
+    assert_eq!(count("%macro m; %end; %mend;\n", "SAS011"), 1);
+    none(
+        &[
+            "%if &x %then %do;\n  %put a;\n%end;\n",
+            "%macro m; %do i = 1 %to 3; data d&i; run; %end; %mend;\n",
+            "%macro m(a);\n%if &a %then %do;\n  %put x;\n%end;\n",
+        ],
+        "SAS011",
+    );
+}
+
+#[test]
+fn sas012_macro_statements_in_open_code() {
+    assert_eq!(at("%if &a %then %if &b %then %do; %end;\n", "SAS012"), [(1, 14)]);
+    assert_eq!(count("%if &a %then %do; %if &b %then %do; %end; %end;\n", "SAS012"), 1);
+    assert_eq!(count("%if &a %then %put x;\n", "SAS012"), 1);
+    assert_eq!(count("%if &a %then %do; %end;\n%else %put y;\n", "SAS012"), 1);
+    assert_eq!(count("%do;\n  %put x;\n%end;\n", "SAS012"), 1);
+    assert_eq!(count("%do i = 1 %to 3;\n%end;\n", "SAS012"), 1);
+    assert_eq!(count("%do %while (&x);\n%end;\n", "SAS012"), 1);
+    assert_eq!(count("%do %until (&x);\n%end;\n", "SAS012"), 1);
+    assert_eq!(count("%if &a %then %do i = 1 %to 3; %end;\n", "SAS012"), 1);
+    assert_eq!(count("data a; set %if &x %then b; %else c;; run;\n", "SAS012"), 2);
+    none(
+        &[
+            "%if %sysfunc(exist(a)) %then %do;\n  proc print data=a; run;\n%end;\n%else %do;\n  %put none;\n%end;\n",
+            "%if &x = 1 %then %do; data a; set b; run; %end;\n",
+            "%macro m; %if &a %then %if &b %then %put x; %do i = 1 %to 3; %end; %mend;\n",
+            "%macro m(a);\n%if &a %then %put x;\n",
+        ],
+        "SAS012",
+    );
+}
+
+#[test]
+fn sas013_unknown_procedures() {
+    assert_eq!(at("proc frq data=a; run;\n", "SAS013"), [(1, 6)]);
+    none(
+        &[
+            "proc lifereg data=a; run;\n",
+            "PROC LifeTest data=a; run;\n",
+            "proc sql; quit;\n",
+            "proc iml; quit;\n",
+            "proc sgplot data=a; run;\n",
+            "proc mianalyze; run;\n",
+            "proc power; run;\n",
+            "proc cdisc model=sdtm; run;\n",
+        ],
+        "SAS013",
+    );
+    let mut workspace = Workspace::default();
+    workspace.settings.procedures = vec!["FRQ".to_string()];
+    let document = parse("file:///a.sas", "proc frq data=a; run;\n");
+    assert!(findings(&workspace, &document).iter().all(|finding| finding.rule != "SAS013"));
+}
+
+#[test]
+fn sas020_reference_in_the_step_of_its_symput() {
+    let text = "data _null_;\n  call symputx('n', 5);\n  x = &n;\n  y = \"é &N.\";\nrun;\n";
+    assert_eq!(at(text, "SAS020"), [(3, 7), (4, 10)]);
+    assert_eq!(count("data _null_; CALL SYMPUT(\"tot\", x); y = &tot; run;\n", "SAS020"), 1);
+    none(
+        &[
+            "data _null_; call symputx('n', 5); run;\n%put &n;\n",
+            "data _null_; call symputx('n', 5); x = '&n'; y = symget('n'); z = &m; run;\n",
+            "data _null_; call symputx(cats('n', i), 5); x = &n; run;\n",
+            "data _null_; call symputx('n', 5); run;\ndata b; x = &n; run;\n",
+        ],
+        "SAS020",
+    );
+}
+
+#[test]
+fn sas021_first_and_last_without_the_by_variable() {
+    assert_eq!(at("data b; set a; by usubjid;\n  if first.paramcd then n = 0;\nrun;\n", "SAS021"), [(2, 6)]);
+    assert_eq!(count("data b; set a; if LAST.usubjid; run;\n", "SAS021"), 1);
+    assert_eq!(count("data b; set a; by x; y = ifn(last.z, 1, 0); run;\n", "SAS021"), 1);
+    none(
+        &[
+            "data b; set a; by usubjid paramcd; if first.paramcd then n = 0; if Last.USUBJID; run;\n",
+            "data b; set a; by descending dt notsorted; if first.dt; run;\n",
+            "data b; do until (last.id); set a; by id; end; if first.id then x = 1; run;\n",
+            "data b; set a; by &byvars; if first.usubjid; run;\n",
+            "data b; set a; by x: ; if first.xa; run;\n",
+            "data b; set a; %bystmt; if first.usubjid; run;\n",
+            "data b; set a; x = 'first.y'n; run;\n",
+            "data b; declare hash first(); rc = first.find(); run;\n",
+            "proc report data=a; column x; compute x; y = first.sum; endcomp; run;\n",
+        ],
+        "SAS021",
+    );
+}
+
+#[test]
+fn sas022_merge_without_by() {
+    assert_eq!(at("data c;\n  merge a b;\nrun;\n", "SAS022"), [(2, 3)]);
+    assert_eq!(count("data c; merge d1-d3; run;\n", "SAS022"), 1);
+    assert_eq!(count("data c; merge d: ; run;\n", "SAS022"), 1);
+    assert_eq!(count("data c; merge a(in=x) b(where=(y > 1)); if x; run;\n", "SAS022"), 1);
+    assert!(found("data c; merge a b; run;\n", "SAS022")[0].hint.contains("MERGENOBY"));
+    none(
+        &[
+            "data c; merge a b; by usubjid; run;\n",
+            "data c; merge a(in=x); run;\n",
+            "data c; merge a b; %byvars; run;\n",
+            "data c; merge a b; &bystmt; run;\n",
+            "data c; merge a b; %if &x %then %do; by y; %end; run;\n",
+            "data c; set a b; run;\n",
+        ],
+        "SAS022",
+    );
+}
+
+#[test]
+fn sas023_ods_destination_left_open() {
+    assert_eq!(at("ods rtf file='a.rtf';\nproc print; run;\n", "SAS023"), [(1, 1)]);
+    for program in [
+        "ods pdf file='a.pdf' style=journal;\n",
+        "ods excel file='a.xlsx' options(sheet_name='x');\n",
+        "ods html body='a.html';\nods rtf close;\n",
+        "ods powerpoint file=ppt;\n",
+        "ods word file='a.docx';\n",
+        "ods tagsets.excelxp file='a.xml' style=minimal;\n",
+        "ods rtf close;\nods rtf file='a.rtf';\n",
+        "ods rtf file='a.rtf';\n%put done;\n",
+    ] {
+        assert_eq!(count(program, "SAS023"), 1, "{program}");
+    }
+    none(
+        &[
+            "ods rtf file='a.rtf' bodytitle startpage=no;\nproc print; run;\nods rtf close;\n",
+            "ods RTF file='a.rtf';\nods _all_ close;\n",
+            "ods tagsets.excelxp body='a.xml';\nods tagsets.excelxp close;\n",
+            "ods pdf(id=a) file='a.pdf';\nods pdf(id=a) close;\n",
+            "ods listing close;\nods rtf;\nods select all;\nods html;\n",
+            "ods listing file='x.lst';\nods output summary=a;\n",
+            "ods rtf file='a.rtf';\n%report;\n%closertf;\n",
+            "ods rtf file='a.rtf';\n%include 'close.sas';\n",
+            "%macro c; ods rtf close; %mend;\nods rtf file='a.rtf';\n%c;\n",
+        ],
+        "SAS023",
+    );
+}
+
+#[test]
+fn sas024_missing_include_files() {
+    let base = std::env::temp_dir().join(format!("sas-include-{}", std::process::id()));
+    let root = base.join("root");
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::write(root.join("setup.sas"), "").unwrap();
+    fs::write(root.join("sub").join("near.sas"), "").unwrap();
+    fs::write(base.join("outside.sas"), "").unwrap();
+    let workspace = Workspace { roots: Roots::new(std::slice::from_ref(&root)), ..Workspace::default() };
+    let uri = Url::from_file_path(root.join("sub").join("main.sas")).unwrap();
+    let text = "%include 'setup.sas';\n%inc \"near.sas\";\n%include 'gone.sas';\n%include \"&p/x.sas\";\n\
+                %include '%x.sas';\n%include myref(a);\n%include myref;\n%include 'C:\\abs\\gone.sas';\n\
+                %include '../../nowhere.sas';\n%include '../gone2.sas';\n";
+    let document = Document::new(uri, Dialect::Sas, 1, text.to_string(), Encoding::Utf16);
+    let lines: Vec<u32> = findings(&workspace, &document)
+        .into_iter()
+        .filter(|finding| finding.rule == "SAS024")
+        .map(|finding| finding.range.start.line + 1)
+        .collect();
+    assert_eq!(lines, [3, 10]);
+    assert!(findings(&Workspace::default(), &document).iter().all(|finding| finding.rule != "SAS024"));
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn sas025_reference_in_single_quotes() {
+    assert_eq!(at("%let dt = 1;\ndata a; x = '&dt'd; run;\n", "SAS025"), [(2, 14)]);
+    assert_eq!(count("%let t = 1;\ntitle 'Study &t é &t.';\n", "SAS025"), 2);
+    assert_eq!(count("%let t = 1;\n%put '&t';\n", "SAS025"), 1);
+    assert_eq!(count("data a; x = '&sysdate9'; run;\n", "SAS025"), 1);
+    assert_eq!(found_in(&["%let study = x;\n"], "footnote '&study';\n", "SAS025").len(), 1);
+    none(
+        &[
+            "%let t = 1;\ntitle \"Study &t\";\n",
+            "title 'R&D and AT&T &nobody';\n",
+            "%let t = 1;\ndata a; x = symget('&t'); y = resolve('&t'); z = prxmatch('/&t/', s); run;\n",
+            "%let t = 1;\ndata _null_; call symputx('&t', 1); call symput('a', '&t'); call execute('%m(&t)'); run;\n",
+            "%let t = 1;\ndata _null_; call prxchange(re, -1, '&t'); run;\n",
+            "%let t = 1;\n%put %nrstr('&t') %str('&t');\n",
+            "%let t = 1;\n/* '&t' */\n* it is '&t';\n",
+        ],
+        "SAS025",
+    );
+}
+
+#[test]
+fn sas026_undefined_macros() {
+    assert_eq!(at("%let x = 1;\n%nothere(a)\n", "SAS026"), [(2, 1)]);
+    assert!(found_in(&["%macro nothere; %mend;\n"], "%NotHere\n", "SAS026").is_empty());
+    none(
+        &[
+            "%macro m; %mend;\n%m\n%m;\n",
+            "%let y = %sysfunc(today()) %upcase(a) %trim(&a) %left(b) %lowcase(C) %eval(1+1) %str(;) %qscan(a,1);\n",
+            "%if %symexist(a) %then %do; %put %sysevalf(1.5) %cmpres(a) %verify(a,b) %datatyp(1); %end;\n",
+            "data a; x = \"%m&i\"; run;\n",
+        ],
+        "SAS026",
+    );
+}
+
+#[test]
+fn sas027_unknown_keyword_argument() {
+    let definition = "%macro tbl(ds, where=, n=5); %mend;\n";
+    let call = |call: &str| found_in(&[definition], call, "SAS027").len();
+    assert_eq!(at(&format!("{definition}%tbl(a, wher=x>1)\n"), "SAS027"), [(2, 9)]);
+    assert_eq!(call("%tbl(a, order=1)\n"), 1);
+    assert_eq!(call("%tbl(ds=a, WHERE=x=1, N=)\n"), 0);
+    assert_eq!(call("%tbl(a, x<=1)\n"), 0);
+    let twice = [definition, definition];
+    assert!(found_in(&twice, "%tbl(order=1)\n", "SAS027").is_empty());
+    assert!(found_in(&["%macro p(a) / parmbuff; %mend;\n"], "%p(order=1)\n", "SAS027").is_empty());
+    assert!(found_in(&["%macro p / PARMBUFF; %mend;\n"], "%p(order=1)\n", "SAS027").is_empty());
+    assert!(found_in(&[], "%elsewhere(order=1)\n", "SAS027").is_empty());
+}
+
+#[test]
+fn clinical_programs_have_no_findings_above_information() {
+    let program = r#"%let study = ABC-1;
+proc sql noprint;
+  select count(*), count(*) into :n1-:n2 from adsl group by trt01pn;
+quit;
+ods escapechar='^';
+ods rtf file="t_14_1.rtf" style=journal nogtitle nogfootnote;
+title1 j=l "&study" j=r "Page ^{thispage} of ^{lastpage}";
+proc report data=final nowd headline split='|' style(report)={width=100%};
+  column param trt1 trt2;
+  define param / group "Parameter" style(column)={cellwidth=40%};
+  define trt1 / display "Drug|(N=&n1)";
+  compute before param;
+    if first.param then line ' ';
+    line @1 param $40.;
+  endcomp;
+run;
+ods rtf close;
+%if &n1 > 0 %then %do;
+  proc sort data=final; by param; run;
+%end;
+data adae; merge ae(in=a) adsl; by usubjid; if a; if first.usubjid then n + 1; run;
+"#;
+    let document = parse("file:///a.sas", program);
+    let found: Vec<(&str, u32)> = findings(&Workspace::default(), &document)
+        .iter()
+        .filter(|finding| {
+            !matches!(
+                finding.severity(),
+                lsp_types::DiagnosticSeverity::INFORMATION | lsp_types::DiagnosticSeverity::HINT
+            )
+        })
+        .map(|finding| (finding.rule, finding.range.start.line + 1))
+        .collect();
+    assert_eq!(found, []);
+}
+
+#[test]
+fn does_not_report_the_end_of_a_do_that_the_tree_lost() {
+    let text = "%macro m;\nproc cas;\n%do i = 1 %to 2;\n  proc ds2;\n  data t; method run(); end; enddata;\n  quit;\n%end;\n%mend m;\n";
+    none(&[text], "SAS011");
+}
