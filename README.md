@@ -227,6 +227,42 @@ Codex waits `startup_timeout_sec`, 10 seconds by default, for the server to star
 { "mcpServers": { "sas": { "command": "sas-language-server", "args": ["--mcp"] } } }
 ```
 
+Antigravity loads MCP tools lazily. It writes the tool schemas to `~/.gemini/antigravity-cli/mcp/sas` and the agent calls the tools through `call_mcp_tool`. MCP tools run in Ask mode by default, so `agy -p` needs an allow rule such as `--settings '{"permissions":{"allow":["mcp(sas/*)"]}}'`. `agy mcp list` lists only the servers of `~/.gemini/config/mcp_config.json`, not those of the workspace file.
+
+### Coverage by agent
+
+The transcripts in `docs/agent-mode/transcripts` record one headless session per agent on the fixtures of `docs/agent-mode/SPEC.md`, started in the fixture folder with the configuration files of this repository and `sas-language-server` 0.1.0 on the PATH. In each session the agent calls all 25 tools, reports the diagnostics of `main.sas`, renames the macro `Report` to `Summary` across `macros.sas` and `main.sas`, applies the edits and checks the references afterwards. A cell is "yes" when the transcript of the agent shows a successful call of the tool. GitHub Copilot in VS Code has no headless mode, so its cells are "pending" until a session in VS Code agent mode is recorded. The extension tests show that the MCP server definition is registered.
+
+| Tool | Copilot in VS Code | Claude Code 2.1.339 | Codex CLI 0.174.0 | Antigravity CLI 1.5.22 |
+|---|---|---|---|---|
+| `sas_hover` | pending | yes | yes | yes |
+| `sas_completion` | pending | yes | yes | yes |
+| `sas_signature_help` | pending | yes | yes | yes |
+| `sas_definition` | pending | yes | yes | yes |
+| `sas_references` | pending | yes | yes | yes |
+| `sas_document_highlight` | pending | yes | yes | yes |
+| `sas_document_symbols` | pending | yes | yes | yes |
+| `sas_document_links` | pending | yes | yes | yes |
+| `sas_workspace_symbols` | pending | yes | yes | yes |
+| `sas_code_actions` | pending | yes | yes | yes |
+| `sas_format_document` | pending | yes | yes | yes |
+| `sas_format_range` | pending | yes | yes | yes |
+| `sas_format_on_type` | pending | yes | yes | yes |
+| `sas_prepare_rename` | pending | yes | yes | yes |
+| `sas_rename` | pending | yes | yes | yes |
+| `sas_folding_ranges` | pending | yes | yes | yes |
+| `sas_selection_ranges` | pending | yes | yes | yes |
+| `sas_prepare_call_hierarchy` | pending | yes | yes | yes |
+| `sas_incoming_calls` | pending | yes | yes | yes |
+| `sas_outgoing_calls` | pending | yes | yes | yes |
+| `sas_inlay_hints` | pending | yes | yes | yes |
+| `sas_semantic_tokens` | pending | yes | yes | yes |
+| `sas_semantic_tokens_delta` | pending | yes | yes | yes |
+| `sas_semantic_tokens_range` | pending | yes | yes | yes |
+| `sas_diagnostics` | pending | yes | yes | yes |
+
+Antigravity reads the configuration files of the workspace. Whether the MCP server definition of the VS Code extension reaches the agent of the Antigravity IDE is not stated in the [Antigravity documentation](https://antigravity.google/docs/mcp) and is not tested.
+
 ## Layout
 
 | File | Contents |
@@ -263,7 +299,7 @@ Codex waits `startup_timeout_sec`, 10 seconds by default, for the server to star
 | `tests/mcp_parity.rs` | every tool in both encodings, compared with the response of the language server to the same request |
 | `tests/mcp_behaviour.rs` | the command line, the MCP messages, the errors, the cross-file results and the reading of files that change on disk |
 | `.mcp.json`, `.codex/config.toml`, `.agents/mcp_config.json` | the MCP server for Claude Code, Codex CLI and Antigravity |
-| `docs/agent-mode` | the plan and the specification of the agent mode |
+| `docs/agent-mode` | the plan and the specification of the agent mode, and in `transcripts` one recorded session per agent |
 | `editors/vscode` | the VS Code client extension and the MCP server definition provider |
 
 ## Limitations

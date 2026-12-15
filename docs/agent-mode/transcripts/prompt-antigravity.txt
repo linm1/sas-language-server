@@ -1,0 +1,13 @@
+Use the MCP server named `sas` for every SAS analysis step. Do not analyse the SAS code yourself. Lines and characters are 0-based UTF-16 unless stated.
+
+Files in the current folder: macros.sas and main.sas.
+
+1. Call sas_diagnostics on main.sas and report the diagnostics.
+2. Call each of these 25 tools at least once on these files and report one line per tool with "ok" or the error text:
+   sas_hover sas_completion sas_signature_help sas_definition sas_references sas_document_highlight sas_document_symbols sas_document_links sas_workspace_symbols sas_code_actions sas_format_document sas_format_range sas_format_on_type sas_prepare_rename sas_rename sas_folding_ranges sas_selection_ranges sas_prepare_call_hierarchy sas_incoming_calls sas_outgoing_calls sas_inlay_hints sas_semantic_tokens sas_semantic_tokens_delta sas_semantic_tokens_range sas_diagnostics
+   Pass the item returned by sas_prepare_call_hierarchy (main.sas line 8 character 12) to sas_incoming_calls and sas_outgoing_calls. Pass the resultId of sas_semantic_tokens to sas_semantic_tokens_delta. Use sas_workspace_symbols with query "report".
+3. Cross-file rename: call sas_rename on main.sas line 8 character 12 (the %REPORT call) with new_name "Summary". Apply the returned WorkspaceEdit to both files with your file edit tool, exactly as returned. Then call sas_references on main.sas line 8 character 12 and confirm that every location is in macros.sas or main.sas and that both files now say Summary.
+
+End with a table: tool, result.
+
+The sas tools are reached through call_mcp_tool with server "sas". If you need a tool schema, read it with read_file from the mcp\sas folder that call_mcp_tool documents, not with a shell command.

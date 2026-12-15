@@ -463,14 +463,19 @@ The Antigravity documentation names `<workspace>/.agents/mcp_config.json` for th
 
 `README.md` gets a table with one row per capability of section 3.2, 25 rows, and one column per agent, Copilot in VS Code, Claude Code, Codex CLI and Antigravity. That is 100 cells.
 
-- A cell is green when an end-to-end transcript in `docs/agent-mode/transcripts/` shows the agent calling that tool and receiving a result that is not `isError`, or when the agent lists the tool and a registration test of section 8 or 9 proves the server that the agent starts is the one tested here.
-- Every other cell is blocked. A blocked cell names the vendor documentation link and the exact limitation, quoted or described in one sentence.
+- A cell is "yes" when an end-to-end transcript in `docs/agent-mode/transcripts/` shows the agent calling that tool and receiving a result that is not `isError`. A registration test alone does not make a cell "yes".
+- A cell is "pending" when nothing in the documentation of the agent prevents the call but no transcript exists yet.
+- A cell is "blocked" when the documentation of the agent prevents the call. A blocked cell names the vendor documentation link and the exact limitation, quoted or described in one sentence.
 - The transcripts contain at least one cross-file rename and one diagnostics call per agent. Claude Code runs as `claude -p --strict-mcp-config --mcp-config .mcp.json`. Copilot in VS Code has no headless mode, so its transcript comes from a manual run.
+
+## Settled questions
+
+- The values in section 7.1 match the LSP server in both encodings. `lsp_responses_match_the_hand_written_values` in `tests/mcp_parity.rs` checks them.
+- Claude Code, Codex and Antigravity start the stdio server in the directory of the session, so the configuration files need no `--root`. The URIs of the transcripts are all in the fixture folder.
+- The existing extension tests pass with the `test-workspace` folder.
 
 ## Open questions
 
-- The values in section 7.1 are derived by hand and have not been run, because this checkout has neither `cargo` on the PATH nor `../tree-sitter-sas`. The ranges of definitions and macro variable references depend on which node the grammar gives the name.
 - Completion and workspace symbol order depend on hash map order in the LSP server. Section 8.2 compares them without order. Making the order deterministic would change LSP behaviour and is outside this change.
-- Whether Claude Code, Codex and Antigravity start a stdio server in the project directory is not stated in their documentation. The transcripts settle it. If one does not, its configuration adds an explicit `--root`.
 - The VS Code version since which `onMcpCollection` is generated from the contribution is not documented. The explicit activation event makes the question irrelevant.
-- The existing extension tests run without a workspace folder. Section 9.1 adds `test-workspace`, and the test agents confirm that the existing tests still pass with it.
+- Whether the Antigravity IDE gives the MCP server definition of a VS Code extension to its agent is not documented and is not tested.
