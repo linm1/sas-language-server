@@ -178,12 +178,18 @@ fn sas020_reference_in_the_step_of_its_symput() {
     let text = "data _null_;\n  call symputx('n', 5);\n  x = &n;\n  y = \"é &N.\";\nrun;\n";
     assert_eq!(at(text, "SAS020"), [(3, 7), (4, 10)]);
     assert_eq!(count("data _null_; CALL SYMPUT(\"tot\", x); y = &tot; run;\n", "SAS020"), 1);
+    assert_eq!(
+        count("%macro m;\n%local k;\ndata _null_; call symputx('k', 1); x = \"&k\"; run;\n%mend m;\n", "SAS020"),
+        1
+    );
     none(
         &[
             "data _null_; call symputx('n', 5); run;\n%put &n;\n",
             "data _null_; call symputx('n', 5); x = '&n'; y = symget('n'); z = &m; run;\n",
             "data _null_; call symputx(cats('n', i), 5); x = &n; run;\n",
             "data _null_; call symputx('n', 5); run;\ndata b; x = &n; run;\n",
+            "%let n = 1;\ndata _null_; old = &n; call symputx('n', 5); run;\n",
+            "%macro m(n);\ndata _null_; if x = \"&n\" then call symput('n', x); run;\n%mend m;\n",
         ],
         "SAS020",
     );
@@ -289,7 +295,6 @@ fn sas024_missing_include_files() {
 fn sas025_reference_in_single_quotes() {
     assert_eq!(at("%let dt = 1;\ndata a; x = '&dt'd; run;\n", "SAS025"), [(2, 14)]);
     assert_eq!(count("%let t = 1;\ntitle 'Study &t é &t.';\n", "SAS025"), 2);
-    assert_eq!(count("%let t = 1;\n%put '&t';\n", "SAS025"), 1);
     assert_eq!(count("data a; x = '&sysdate9'; run;\n", "SAS025"), 1);
     assert_eq!(found_in(&["%let study = x;\n"], "footnote '&study';\n", "SAS025").len(), 1);
     none(
@@ -301,6 +306,8 @@ fn sas025_reference_in_single_quotes() {
             "%let t = 1;\ndata _null_; call prxchange(re, -1, '&t'); run;\n",
             "%let t = 1;\n%put %nrstr('&t') %str('&t');\n",
             "%let t = 1;\n/* '&t' */\n* it is '&t';\n",
+            "%let t = 1;\n%put '&t';\n%let u = '&t';\nfilename f %unquote(%nrbquote('&t'));\n%m(x='&t');\n",
+            "%let t = 1;\ndata _null_; put 'connect host=\"&t\"'; put 'filename f \"&t\";'; run;\n",
         ],
         "SAS025",
     );

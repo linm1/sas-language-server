@@ -132,7 +132,7 @@ fn sees_a_change_in_another_file() {
     fs::create_dir_all(&root).unwrap();
     let definitions = root.join("definitions.sas");
     let main = root.join("main.sas");
-    fs::write(&main, "%put 'é &studyid';\n%report(x)\n%put &other;\n").unwrap();
+    fs::write(&main, "title 'é &studyid';\n%report(x)\n%put &other;\n").unwrap();
     let mut mcp = Mcp::start(&root);
     let mut seen: Vec<[Value; 2]> = Vec::new();
     for text in [

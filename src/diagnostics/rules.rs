@@ -282,13 +282,15 @@ fn visit(workspace: &Workspace, document: &Document, node: Node, context: Contex
                 }
             }
         }
+        // The macro processor treats quotation marks as text, so it resolves `&name` in single quotes in the
+        // arguments of a macro call and in %LET, %PUT and other macro statements.
+        "macro_let_statement" | "macro_put_statement" | "macro_statement" => inner.quiet = true,
         "macro_call" => {
-            if let Some(name) = node.child_by_field_name("name") {
-                let lowered = lower(document, name);
-                inner.quiet |= matches!(lowered.as_str(), "%str" | "%nrstr");
-                if !context.in_error {
-                    record_call(document, node, name, scan);
-                }
+            inner.quiet = true;
+            if let Some(name) = node.child_by_field_name("name")
+                && !context.in_error
+            {
+                record_call(document, node, name, scan);
             }
         }
         _ => {}
@@ -463,9 +465,31 @@ fn symput_references(document: &Document, nodes: &[Node], found: &mut Vec<Findin
     if created.is_empty() {
         return;
     }
+    // A name that the file gives a value before the step can be read on purpose for its earlier value. A %LOCAL or
+    // %GLOBAL statement gives no value.
+    let declares = |detail: &Option<String>| {
+        detail.as_deref().is_some_and(|detail| {
+            let start = detail.get(..7).unwrap_or(detail).to_ascii_lowercase();
+            start.starts_with("%local") || start.starts_with("%global")
+        })
+    };
+    let step_start = nodes.iter().map(|node| node.start_byte()).min().unwrap_or(0);
+    let step_start = document.range(step_start..step_start).start;
+    let defined_before = |name: &str| {
+        document.symbols.occurrences.iter().any(|occurrence| {
+            occurrence.kind == SymbolKind::MacroVariable
+                && occurrence.definition
+                && occurrence.name == name
+                && occurrence.range.start < step_start
+                && !declares(&occurrence.detail)
+        })
+    };
     for reference in nodes.iter().filter(|node| node.kind() == "macro_variable") {
         let text = document.node_text(*reference);
-        if simple_reference(text).is_some_and(|name| created.contains(&name.to_ascii_lowercase())) {
+        if simple_reference(text)
+            .map(str::to_ascii_lowercase)
+            .is_some_and(|name| created.contains(&name) && !defined_before(&name))
+        {
             found.push(Finding::new(
                 "SAS020",
                 document.node_range(*reference),
@@ -738,7 +762,9 @@ fn include(workspace: &Workspace, document: &Document, statement: Node, found: &
 /// Records each `&name` of a single-quoted string.
 fn quoted_references(document: &Document, node: Node, found: &mut Vec<Quoted>) {
     let text = document.node_text(node);
-    if !text.starts_with('\'') {
+    // A string that holds a `;` or a double-quoted part is SAS code that a PUT or CALL EXECUTE writes, and its
+    // references resolve when the written code runs.
+    if !text.starts_with('\'') || text.contains(';') || text[1..].contains('"') {
         return;
     }
     let bytes = text.as_bytes();
