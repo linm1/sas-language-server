@@ -23,7 +23,7 @@ use crate::language::Dialect;
 use crate::workspace::Workspace;
 use recovery::{Program, Syntax};
 
-pub use rules::{Questions, questions};
+pub use rules::{Questions, includes, missing, questions};
 
 /// The largest number of findings of a file.
 pub const LIMIT: usize = 200;

@@ -34,8 +34,8 @@ pub struct Session {
     states: Vec<(Encoding, State)>,
     /// The state of validate_sas and diagnose, which holds the index of the workspace and no open documents.
     validator: Option<State>,
-    /// The files that validate_sas read, with their results, by path.
-    pub(super) validated: HashMap<PathBuf, Validated>,
+    /// The last checked text of each file and of each `code` with its result, by path and whether it was `code`.
+    pub(super) validated: HashMap<(PathBuf, bool), Validated>,
     next_request: i32,
 }
 

@@ -5,7 +5,7 @@
 //! that a caller can leave out the files that answer nothing.
 
 use std::collections::HashSet;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use lsp_types::Range;
 use serde_json::json;
@@ -16,6 +16,7 @@ use crate::analysis::{FileSymbols, SymbolKind};
 use crate::builtins;
 use crate::document::Document;
 use crate::language::Dialect;
+use crate::roots::Roots;
 use crate::settings::Settings;
 use crate::workspace::Workspace;
 
@@ -727,28 +728,73 @@ fn open_destinations(document: &Document, scan: &mut Scan) {
     }
 }
 
+/// Returns each file that a `%INCLUDE` statement names with a relative path, and the places where it is looked for.
+fn included<'a>(
+    workspace: &Workspace,
+    document: &'a Document,
+    statement: Node<'a>,
+) -> Vec<(Node<'a>, &'a str, Vec<PathBuf>)> {
+    // Without roots no place is inside one, and nothing is asked of the file system.
+    if workspace.roots.directories().is_empty() {
+        return Vec::new();
+    }
+    let own = document.uri.to_file_path().ok();
+    let mut cursor = statement.walk();
+    let files = statement.children_by_field_name("file", &mut cursor).filter(|file| file.kind() == "string");
+    files
+        .filter_map(|file| {
+            let text = document.node_text(file);
+            let inner = text.get(1..text.len().saturating_sub(1))?;
+            let path = Path::new(inner);
+            if inner.is_empty()
+                || inner.contains(['&', '%'])
+                || path.has_root()
+                || matches!(path.components().next(), Some(Component::Prefix(_)))
+            {
+                return None;
+            }
+            let bases = workspace.roots.directories().iter().map(|root| root.as_path());
+            let candidates = bases.chain(own.as_deref().and_then(Path::parent)).map(|base| base.join(path)).collect();
+            Some((file, inner, candidates))
+        })
+        .collect()
+}
+
+/// Returns true when an included file is missing, which means that it can be looked for inside the roots and is in
+/// none of those places.
+pub fn missing(roots: &Roots, candidates: &[PathBuf]) -> bool {
+    // A file that does not exist is told apart first, which costs less than the check of the roots.
+    !candidates.iter().any(|candidate| candidate.exists() && roots.contains(candidate))
+        && candidates.iter().any(|candidate| roots.contains(candidate))
+}
+
+/// Returns what the SAS024 findings of a document depend on outside its text and the index: the places of each
+/// included file and whether it is missing.
+pub fn includes(workspace: &Workspace, document: &Document) -> Vec<(Vec<PathBuf>, bool)> {
+    let mut found = Vec::new();
+    if document.dialect != Dialect::Sas
+        || !document.text.as_bytes().windows(4).any(|window| window.eq_ignore_ascii_case(b"%inc"))
+    {
+        return found;
+    }
+    let mut stack = vec![document.tree.root_node()];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "include_statement" {
+            for (_, _, candidates) in included(workspace, document, node) {
+                let missing = missing(&workspace.roots, &candidates);
+                found.push((candidates, missing));
+            }
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.children(&mut cursor));
+    }
+    found
+}
+
 /// SAS024.
 fn include(workspace: &Workspace, document: &Document, statement: Node, found: &mut Vec<Finding>) {
-    let mut cursor = statement.walk();
-    for file in statement.children_by_field_name("file", &mut cursor).filter(|file| file.kind() == "string") {
-        let text = document.node_text(file);
-        let Some(inner) = text.get(1..text.len().saturating_sub(1)) else { continue };
-        let path = Path::new(inner);
-        if inner.is_empty()
-            || inner.contains(['&', '%'])
-            || path.has_root()
-            || matches!(path.components().next(), Some(Component::Prefix(_)))
-        {
-            continue;
-        }
-        let own = document.uri.to_file_path().ok();
-        let bases = workspace.roots.directories().iter().map(|root| root.as_path());
-        let mut checked = bases
-            .chain(own.as_deref().and_then(Path::parent))
-            .map(|base| base.join(path))
-            .filter(|candidate| workspace.roots.contains(candidate))
-            .peekable();
-        if checked.peek().is_some() && !checked.any(|candidate| candidate.exists()) {
+    for (file, inner, candidates) in included(workspace, document, statement) {
+        if missing(&workspace.roots, &candidates) {
             found.push(Finding::new(
                 "SAS024",
                 document.node_range(file),

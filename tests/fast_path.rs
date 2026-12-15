@@ -40,16 +40,21 @@ impl Mcp {
 
     /// Returns the findings of `validate_sas` on a file.
     fn validate(&mut self, file: &str, include_info: bool) -> Value {
+        self.findings(json!({ "file": file, "include_info": include_info }))
+    }
+
+    /// Returns the findings of `validate_sas` with any arguments.
+    fn findings(&mut self, arguments: Value) -> Value {
         let request = json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": { "name": "validate_sas", "arguments": { "file": file, "include_info": include_info } },
+            "params": { "name": "validate_sas", "arguments": arguments },
         });
         writeln!(self.input, "{request}").unwrap();
         let mut line = String::new();
         self.output.read_line(&mut line).unwrap();
         let response: Value = serde_json::from_str(&line).unwrap();
         let result = &response["result"];
-        assert_eq!(result["isError"], false, "{file}: {response}");
+        assert_eq!(result["isError"], false, "{arguments}: {response}");
         result["structuredContent"]["result"]["findings"].clone()
     }
 }
@@ -154,6 +159,60 @@ fn sees_a_change_in_another_file() {
     // The changes of the other file change the findings, so the comparisons above would catch a stale index.
     assert_ne!(seen[0][0], seen[1][0]);
     assert_ne!(seen[1][1], seen[2][1]);
+    drop(mcp);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Returns the findings of a repeated call in a running server after checking them against those of a new server,
+/// which has nothing to reuse.
+fn repeated(mcp: &mut Mcp, root: &Path, arguments: &Value) -> Value {
+    let expected = Mcp::start(root).findings(arguments.clone());
+    for call in 0..2 {
+        assert_eq!(mcp.findings(arguments.clone()), expected, "call {call} of {arguments}");
+    }
+    expected
+}
+
+#[test]
+fn a_kept_result_follows_includes_code_and_context() {
+    let root = std::env::temp_dir().join(format!("sas-kept-result-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let included = root.join("setup.sas");
+    let definitions = root.join("definitions.sas");
+    let context = root.join("context.sas");
+    fs::write(root.join("main.sas"), "%include \"setup.sas\";\n").unwrap();
+    fs::write(&definitions, "%macro report(ds); %mend;\n").unwrap();
+    fs::write(&context, "data a; run;\n").unwrap();
+    let mut mcp = Mcp::start(&root);
+
+    let main = json!({ "file": "main.sas" });
+    let missing = repeated(&mut mcp, &root, &main);
+    fs::write(&included, "").unwrap();
+    let present = repeated(&mut mcp, &root, &main);
+    assert_ne!(missing, present);
+    fs::remove_file(&included).unwrap();
+    assert_eq!(repeated(&mut mcp, &root, &main), missing);
+
+    let code = json!({ "code": "%report(dsn=a)\n%include \"setup.sas\";\n", "context_file": "context.sas" });
+    let first = repeated(&mut mcp, &root, &code);
+    fs::write(&included, "").unwrap();
+    let second = repeated(&mut mcp, &root, &code);
+    assert_ne!(first, second);
+    fs::write(&definitions, "%macro report(dsn); %mend;\n").unwrap();
+    let third = repeated(&mut mcp, &root, &code);
+    assert_ne!(second, third);
+    fs::write(&context, "%macro report(other); %mend;\n").unwrap();
+    repeated(&mut mcp, &root, &code);
+
+    // The same combined text, once with the line in the context and once with it in the code.
+    fs::write(&context, "proc sort data=a; run;\n").unwrap();
+    let in_context = json!({ "code": "data b; run;\n", "context_file": "context.sas" });
+    let before = repeated(&mut mcp, &root, &in_context);
+    fs::write(&context, "").unwrap();
+    let in_code = json!({ "code": "proc sort data=a; run;\ndata b; run;\n", "context_file": "context.sas" });
+    assert_ne!(repeated(&mut mcp, &root, &in_code), before);
+
     drop(mcp);
     fs::remove_dir_all(root).unwrap();
 }

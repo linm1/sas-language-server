@@ -47,10 +47,14 @@ fn result(findings: &[Finding]) -> Value {
     json!({ "valid": counts["errors"] == 0, "summary": counts, "findings": findings })
 }
 
-/// A file that validate_sas read, with what its result depends on.
+/// A text that validate_sas checked, with what its result depends on.
 pub(super) struct Validated {
     document: Document,
+    /// The bytes of the `code` in the text, or nothing when the text is a file.
+    snippet: Option<(usize, usize)>,
     include_info: bool,
+    /// The places of each included file and whether it was missing.
+    includes: Vec<(Vec<PathBuf>, bool)>,
     /// Whether the findings depend on other files of the workspace.
     asks: bool,
     /// The generation of the index of the result, which counts when `asks` is true.
@@ -229,51 +233,67 @@ impl Session {
         }
     }
 
-    /// Indexes the workspace when a document needs other files to be checked, and returns its findings.
-    fn findings(&mut self, document: &Document, include_info: bool) -> Vec<Finding> {
-        let questions = diagnostics::questions(self.settings(), document, include_info);
-        if !questions.is_empty() {
-            self.refresh_validator();
-        }
-        diagnostics::findings(self.validator().server.workspace(), document)
-    }
-
-    /// Returns the result of a file. The result of an earlier call is returned when the file and, for a result that
-    /// depends on other files, the index have not changed. A file with `%INCLUDE` is checked again at every call,
-    /// because its findings depend on which files exist.
+    /// Returns the result of a file.
     fn validate_file(&mut self, file: &str, include_info: bool) -> Result<Value, String> {
         let resolved = self.resolve(file)?;
         // The index spells a file as its listing does, and so has to the document, which replaces the indexed file.
         let path: PathBuf = std::path::absolute(&resolved).unwrap_or(resolved);
         let content = read(&path)?;
-        let mut cached = self.validated.remove(&path).filter(|cached| cached.document.text == content);
-        let includes = content.as_bytes().windows(4).any(|window| window.eq_ignore_ascii_case(b"%inc"));
+        self.checked(path, content, None, include_info)
+    }
+
+    /// Returns the result of a file, or of the `code` at the bytes `snippet` of a text. The result of an earlier call
+    /// is returned when nothing that it depends on has changed: the text, the files that `%INCLUDE` statements look
+    /// for and, for a result that depends on other files, the index.
+    fn checked(
+        &mut self,
+        path: PathBuf,
+        content: String,
+        snippet: Option<(usize, usize)>,
+        include_info: bool,
+    ) -> Result<Value, String> {
+        let key = (path, snippet.is_some());
+        let mut cached = self.validated.remove(&key).filter(|cached| cached.document.text == content);
         let mut refreshed = false;
-        if let Some(entry) = cached.take_if(|entry| entry.include_info == include_info && !includes) {
+        let roots = &self.roots;
+        if let Some(entry) = cached.take_if(|entry| {
+            entry.include_info == include_info
+                && entry.snippet == snippet
+                && entry.includes.iter().all(|(places, missing)| diagnostics::missing(roots, places) == *missing)
+        }) {
             refreshed = entry.asks;
             if !entry.asks || entry.generation == self.refresh_validator() {
                 let result = entry.result.clone();
-                self.validated.insert(path, entry);
+                self.validated.insert(key, entry);
                 return Ok(result);
             }
             cached = Some(entry);
         }
+        // What a text asks does not change with other files.
+        let known = cached.as_ref().filter(|entry| entry.include_info == include_info).map(|entry| entry.asks);
         let mut document = match cached {
             Some(cached) => cached.document,
-            None => document(&path, content)?,
+            None => document(&key.0, content)?,
         };
-        let asks = !diagnostics::questions(self.settings(), &document, include_info).is_empty();
+        let asks =
+            known.unwrap_or_else(|| !diagnostics::questions(self.settings(), &document, include_info).is_empty());
         if asks && !refreshed {
             self.refresh_validator();
         }
         let state = self.validator();
-        let spelled = state.documents.spelling(&path);
-        if let Ok(uri) = Url::from_file_path(spelled) {
+        if let Ok(uri) = Url::from_file_path(state.documents.spelling(&key.0)) {
             document.uri = uri;
         }
-        let result = result(&reported(diagnostics::findings(state.server.workspace(), &document), include_info));
+        // Looked up before the findings, so that a file that appears in between is seen at the next call.
+        let includes = diagnostics::includes(state.server.workspace(), &document);
+        let mut findings = diagnostics::findings(state.server.workspace(), &document);
+        if let Some(snippet) = snippet {
+            findings = inside(&document, snippet, findings);
+        }
+        let result = result(&reported(findings, include_info));
         let generation = state.documents.generation();
-        self.validated.insert(path, Validated { document, include_info, asks, generation, result: result.clone() });
+        let entry = Validated { document, snippet, include_info, includes, asks, generation, result: result.clone() };
+        self.validated.insert(key, entry);
         Ok(result)
     }
 
@@ -317,32 +337,9 @@ impl Session {
         if !before.is_empty() && !before.ends_with('\n') {
             before.push('\n');
         }
-        let (start, end) = (before.len(), before.len() + code.len());
+        let snippet = (before.len(), before.len() + code.len());
         let newline = if code.ends_with('\n') || after.is_empty() { "" } else { "\n" };
-        let document = document(&path, format!("{before}{code}{newline}{after}"))?;
-        let first_line = document.range(start..start).start.line;
-        let mut found = Vec::new();
-        for mut finding in self.findings(&document, include_info) {
-            let mut from = document.offset(finding.range.start);
-            let to = document.offset(finding.range.end);
-            // A missing token at the end of the code can be placed after the white space that follows it.
-            if from == to && from >= end {
-                from = document.text[..from].trim_end().len();
-                if from > start && from <= end {
-                    finding.range = document.range(from..from);
-                } else {
-                    continue;
-                }
-            } else if from < start || from >= end {
-                continue;
-            } else if to > end {
-                finding.range = document.range(from..end);
-            }
-            finding.range.start.line -= first_line;
-            finding.range.end.line -= first_line;
-            found.push(finding);
-        }
-        Ok(result(&reported(found, include_info)))
+        self.checked(path, format!("{before}{code}{newline}{after}"), Some(snippet), include_info)
     }
 
     fn diagnose_workspace(&mut self) -> Result<Value, String> {
@@ -383,6 +380,34 @@ impl Session {
             .collect();
         Ok(json!({ "files": files }))
     }
+}
+
+/// Returns the findings that are inside the bytes `start..end` of a document, with lines counted from the line of
+/// `start`.
+fn inside(document: &Document, (start, end): (usize, usize), findings: Vec<Finding>) -> Vec<Finding> {
+    let first_line = document.range(start..start).start.line;
+    let mut found = Vec::new();
+    for mut finding in findings {
+        let mut from = document.offset(finding.range.start);
+        let to = document.offset(finding.range.end);
+        // A missing token at the end of the code can be placed after the white space that follows it.
+        if from == to && from >= end {
+            from = document.text[..from].trim_end().len();
+            if from > start && from <= end {
+                finding.range = document.range(from..from);
+            } else {
+                continue;
+            }
+        } else if from < start || from >= end {
+            continue;
+        } else if to > end {
+            finding.range = document.range(from..end);
+        }
+        finding.range.start.line -= first_line;
+        finding.range.end.line -= first_line;
+        found.push(finding);
+    }
+    found
 }
 
 fn respond<T: DeserializeOwned>(response: lsp_server::Response) -> Result<T, String> {
