@@ -1,0 +1,1 @@
+{ "mcpServers": { "sas": { "command": "sas-language-server", "args": ["--mcp"] } } }

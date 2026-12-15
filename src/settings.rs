@@ -37,9 +37,14 @@ impl Settings {
     /// Reads the settings from a JSON value. The value is either the settings object itself or an object with the
     /// settings under the key `sasLanguageServer` or `sas`. A value that does not decode gives the default settings.
     pub fn from_value(value: Option<&Value>) -> Settings {
-        let Some(value) = value else { return Settings::default() };
+        value.and_then(|value| Settings::decode(value).ok()).unwrap_or_default()
+    }
+
+    /// Decodes the settings from a JSON value in the forms that `from_value` accepts and returns the error of a
+    /// value that does not decode.
+    pub fn decode(value: &Value) -> Result<Settings, serde_json::Error> {
         let inner = value.get("sasLanguageServer").or_else(|| value.get("sas")).unwrap_or(value);
-        serde_json::from_value(inner.clone()).unwrap_or_default()
+        serde_json::from_value(inner.clone())
     }
 
     /// Returns the autocall directories as absolute paths.

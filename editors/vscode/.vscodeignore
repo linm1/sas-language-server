@@ -8,3 +8,4 @@ tsconfig.json
 *.vsix
 **/*.d.ts
 **/*.map
+test-workspace/**

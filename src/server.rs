@@ -199,6 +199,42 @@ impl Server {
         }
     }
 
+    /// Creates a server for the MCP mode from its workspace roots and settings. The server starts no thread and
+    /// reads no file. The MCP mode reads the files of the roots and of the autocall directories into the workspace.
+    pub fn for_agent(roots: Vec<PathBuf>, settings: Settings, encoding: Encoding) -> Server {
+        let mut server = Server::new(&InitializeParams::default(), encoding);
+        server.autocall = settings.autocall_directories(&roots);
+        server.roots = roots;
+        server.workspace.settings = settings;
+        server
+    }
+
+    /// Returns the workspace folders.
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.roots
+    }
+
+    /// Returns the autocall directories of the settings as absolute paths.
+    pub fn autocall_directories(&self) -> &[PathBuf] {
+        &self.autocall
+    }
+
+    /// Returns the open documents and the indexed files.
+    pub fn workspace(&self) -> &Workspace {
+        &self.workspace
+    }
+
+    /// Returns the open documents and the indexed files for a change.
+    pub fn workspace_mut(&mut self) -> &mut Workspace {
+        &mut self.workspace
+    }
+
+    /// Removes an open document and the last semantic tokens of its URI.
+    pub fn close_document(&mut self, uri: &Url) {
+        self.workspace.open.remove(uri);
+        self.semantic.remove(uri);
+    }
+
     /// Runs the initialize handshake on a connection and then the message loop until the client sends exit.
     pub fn serve(connection: &Connection) -> Result<(), Failure> {
         let (id, value) = connection.initialize_start()?;

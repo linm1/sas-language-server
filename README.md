@@ -1,6 +1,6 @@
 # sas-language-server
 
-A language server for SAS, DS2 and CASL. It parses files with the SAS, DS2 and CASL grammars of [tree-sitter-sas](https://github.com/ThomasThelen/tree-sitter-sas-lang) and speaks the Language Server Protocol on standard input and output.
+A language server for SAS, DS2 and CASL. It parses files with the SAS, DS2 and CASL grammars of [tree-sitter-sas](https://github.com/ThomasThelen/tree-sitter-sas-lang) and speaks the Language Server Protocol on standard input and output. With `--mcp` it speaks the Model Context Protocol instead and offers the same features as tools to coding agents, as described in [Agent mode](#agent-mode).
 
 ## Building and installing
 
@@ -18,7 +18,12 @@ cargo test
 
 A tag that starts with `v` builds the server for x86_64 and aarch64 Linux, x86_64 and aarch64 macOS and x86_64 Windows, and `.github/workflows/release.yml` attaches one archive per platform to the GitHub release.
 
-`sas-language-server --version` prints the version. The server takes no other options. `--stdio` is accepted for clients that pass it.
+`sas-language-server --version` prints the version and `--help` prints the usage text. Without `--mcp` the server speaks the Language Server Protocol, and `--stdio` is accepted for clients that pass it. `--mcp` and `--root <dir>` start the MCP server of [Agent mode](#agent-mode).
+
+```
+Usage: sas-language-server [--stdio]
+       sas-language-server --mcp [--root <dir>]...
+```
 
 ## Features
 
@@ -144,7 +149,7 @@ language-servers = ["sas-language-server"]
 
 ### VS Code
 
-`editors/vscode` contains a client extension that registers the `sas`, `ds2` and `casl` languages, contains TextMate grammars of the three languages and starts the server. Its README describes the features and the settings for users. When the setting `sasLanguageServer.path` is empty, the extension starts the executable in its `server` directory, or `sas-language-server` on the PATH when that directory has no executable. The settings `sasLanguageServer.autocall`, `sasLanguageServer.macroVariables` and `sasLanguageServer.diagnostics.*` are the settings of the server, and `sasLanguageServer.log` sets its log level.
+`editors/vscode` contains a client extension that registers the `sas`, `ds2` and `casl` languages, contains TextMate grammars of the three languages and starts the server. Its README describes the features and the settings for users. When the setting `sasLanguageServer.path` is empty, the extension starts the executable in its `server` directory, or `sas-language-server` on the PATH when that directory has no executable. The settings `sasLanguageServer.autocall`, `sasLanguageServer.macroVariables` and `sasLanguageServer.diagnostics.*` are the settings of the server, and `sasLanguageServer.log` sets its log level. `sasLanguageServer.lsp.enabled` set to false stops the language client of the editor, so that another SAS extension can serve the editor, and keeps the MCP server definition for agents.
 
 ```sh
 cargo build
@@ -160,11 +165,79 @@ The launch configuration "VS Code extension" in `.vscode/launch.json` at the rep
 
 The semantic tokens of the server replace the colours of the TextMate grammars once the server has started.
 
+## Agent mode
+
+`sas-language-server --mcp` speaks the [Model Context Protocol](https://modelcontextprotocol.io/specification/2025-06-18) over standard input and output, with one JSON-RPC message per line. It offers 25 tools, one for each request of the language server and `sas_diagnostics` for the diagnostics that the server publishes. Each tool builds the parameters of its LSP request from its arguments and returns the result of the language server unchanged in `structuredContent.result` and as JSON text. `tools/list` describes the arguments of every tool.
+
+| Tools | LSP requests |
+|---|---|
+| `sas_hover`, `sas_completion`, `sas_signature_help` | hover, completion and signature help |
+| `sas_definition`, `sas_references`, `sas_document_highlight` | definition, references and document highlights |
+| `sas_document_symbols`, `sas_workspace_symbols`, `sas_document_links` | document symbols, workspace symbols and document links |
+| `sas_prepare_rename`, `sas_rename` | prepare rename and rename |
+| `sas_format_document`, `sas_format_range`, `sas_format_on_type` | formatting, range formatting and on-type formatting |
+| `sas_code_actions`, `sas_diagnostics` | code actions and the diagnostics of `textDocument/publishDiagnostics` |
+| `sas_folding_ranges`, `sas_selection_ranges`, `sas_inlay_hints` | folding ranges, selection ranges and inlay hints |
+| `sas_prepare_call_hierarchy`, `sas_incoming_calls`, `sas_outgoing_calls` | the call hierarchy |
+| `sas_semantic_tokens`, `sas_semantic_tokens_delta`, `sas_semantic_tokens_range` | semantic tokens |
+
+- `--root <dir>` names a workspace folder and can be given more than once. Without it the current directory is the only root. A relative `file` argument is resolved against the first root, and a `file` can also be an absolute path or a `file:` URI.
+- Lines and characters are 0-based. The `encoding` argument of every tool is `utf-16`, the default, or `utf-8`, and it applies to the positions of the arguments and of the result.
+- The first tool call in an encoding reads every `.sas`, `.ds2` and `.casl` file of the roots and of the autocall directories. Every call reads the files again whose modification time or length changed, so edits that an agent makes on disk are seen by the next call.
+- No tool changes a file. Rename, formatting and code actions return edits that the agent applies.
+- The environment variable `SAS_LANGUAGE_SERVER_SETTINGS` holds the [settings](#settings) as JSON, and `SAS_LANGUAGE_SERVER_LOG` sets the log level. Logs go to standard error.
+
+The agents start `sas-language-server` from the PATH, for example after `cargo install --path .`, except VS Code, which starts the executable of the extension.
+
+### GitHub Copilot in VS Code
+
+The VS Code extension in `editors/vscode` registers the MCP server with [`vscode.lm.registerMcpServerDefinitionProvider`](https://code.visualstudio.com/api/extension-guides/ai/mcp) for VS Code 1.101 and later. The definition runs the executable that the language client uses with `--mcp` and one `--root` for each workspace folder, and passes `sasLanguageServer.log` and the settings of the server in the environment. A window without a folder on disk gets no MCP server. The label of the definition is "SAS language server".
+
+### Claude Code
+
+`.mcp.json` at the root of this repository registers the server for [Claude Code](https://code.claude.com/docs/en/mcp). Claude Code asks for approval before it uses a project server in an interactive session, and `claude -p` loads it without asking.
+
+```json
+{ "mcpServers": { "sas": { "type": "stdio", "command": "sas-language-server", "args": ["--mcp"] } } }
+```
+
+```sh
+claude -p --strict-mcp-config --mcp-config .mcp.json "List the diagnostics of main.sas"
+```
+
+Claude Code warns when the output of a tool exceeds 10,000 tokens and limits it to 25,000 tokens by default. `MAX_MCP_OUTPUT_TOKENS` raises the limit for large semantic token results.
+
+### Codex CLI
+
+`.codex/config.toml` of this repository registers the server for the [Codex CLI](https://learn.chatgpt.com/docs/extend/mcp?surface=cli). Codex reads the project file only in trusted projects. The same table in `~/.codex/config.toml` registers the server for every project, and `codex mcp list` shows the registered servers.
+
+```toml
+[mcp_servers.sas]
+command = "sas-language-server"
+args = ["--mcp"]
+```
+
+Codex waits `startup_timeout_sec`, 10 seconds by default, for the server to start and `tool_timeout_sec`, 60 seconds by default, for a tool call. The server answers `initialize` without reading files, and the first tool call reads the roots.
+
+### Antigravity
+
+`.agents/mcp_config.json` of this repository registers the server for the workspace in [Antigravity](https://antigravity.google/docs/mcp). `~/.gemini/config/mcp_config.json` registers it for all projects.
+
+```json
+{ "mcpServers": { "sas": { "command": "sas-language-server", "args": ["--mcp"] } } }
+```
+
 ## Layout
 
 | File | Contents |
 |---|---|
+| `src/main.rs` | the command line |
 | `src/server.rs` | capabilities, the initialize handshake, document synchronisation, background indexing, cancellation and the dispatch of requests |
+| `src/mcp/mod.rs` | the MCP mode, its JSON-RPC messages, `initialize` and `tools/call` |
+| `src/mcp/tools.rs` | the tools and the LSP parameters that each tool builds |
+| `src/mcp/arguments.rs` | the parameters of the tools, their schemas and the check of the arguments |
+| `src/mcp/session.rs` | one language server state per position encoding and the run of a tool call |
+| `src/mcp/documents.rs` | the files that the MCP mode reads again when they change on disk |
 | `src/settings.rs` | the settings of the client |
 | `src/logging.rs` | messages on standard error |
 | `src/document.rs` | open documents, incremental parsing and the embedded DS2 and CASL programs |
@@ -187,7 +260,11 @@ The semantic tokens of the server replace the colours of the TextMate grammars o
 | `tests/protocol.rs` | a session of requests on an in-memory connection |
 | `tests/corpus.rs` | every feature at many positions of the probe programs and the external corpus, with UTF-8 and UTF-16 positions |
 | `tests/incremental.rs` | random edits through incremental parsing, compared with fresh parses |
-| `editors/vscode` | the VS Code client extension |
+| `tests/mcp_parity.rs` | every tool in both encodings, compared with the response of the language server to the same request |
+| `tests/mcp_behaviour.rs` | the command line, the MCP messages, the errors, the cross-file results and the reading of files that change on disk |
+| `.mcp.json`, `.codex/config.toml`, `.agents/mcp_config.json` | the MCP server for Claude Code, Codex CLI and Antigravity |
+| `docs/agent-mode` | the plan and the specification of the agent mode |
+| `editors/vscode` | the VS Code client extension and the MCP server definition provider |
 
 ## Limitations
 

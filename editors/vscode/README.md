@@ -8,6 +8,7 @@ This extension registers the `sas`, `ds2` and `casl` languages for `.sas`, `.ds2
 - Go to definition, find references, hover, document and workspace symbols, and completion for macros, macro variables, data sets, librefs, filerefs, formats and functions
 - Semantic highlighting, and a TextMate grammar that colours files before the server starts and colours `sas`, `ds2` and `casl` code blocks in Markdown
 - The program text of PROC DS2 and PROC CAS is highlighted as DS2 and CASL
+- The MCP server "SAS language server" for agents in VS Code, such as GitHub Copilot, which offers the features of the server as tools
 - Indentation after `do;`, `%do;`, `data`, `proc`, `%macro` and `method` statements, and before `end;`, `run;`, `quit;` and `%mend;`
 
 The language server README lists every feature.
@@ -20,6 +21,7 @@ Each platform-specific package includes the server executable. The `sasLanguageS
 
 | Setting | Description |
 |---|---|
+| `sasLanguageServer.lsp.enabled` | Starts the language server for the editor. The MCP server for agents is registered whether or not this setting is on. |
 | `sasLanguageServer.path` | The path of the server executable. Empty uses the included executable. |
 | `sasLanguageServer.autocall` | Directories whose `.sas` files define autocall macros |
 | `sasLanguageServer.macroVariables` | Macro variables defined outside the workspace, such as in an autoexec file |
@@ -32,4 +34,4 @@ The command **SAS: Restart Language Server** restarts the server.
 
 ## The SAS extension of SAS Institute
 
-The SAS extension of SAS Institute also registers the `sas` language. With both extensions installed, both language servers run on `.sas` files and both report diagnostics and completions. Disable one of the two extensions in a workspace to keep one set of results.
+The SAS extension of SAS Institute also registers the `sas` language. With both extensions installed, both language servers run on `.sas` files and both report diagnostics and completions. Disable one of the two extensions in a workspace to keep one set of results, or set `sasLanguageServer.lsp.enabled` to false to keep the editor features of the SAS Institute extension and the MCP server of this one.

@@ -1,0 +1,3 @@
+[mcp_servers.sas]
+command = "sas-language-server"
+args = ["--mcp"]

@@ -1,0 +1,1 @@
+{ "mcpServers": { "sas": { "type": "stdio", "command": "sas-language-server", "args": ["--mcp"] } } }

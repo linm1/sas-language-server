@@ -13,6 +13,7 @@ pub mod inlay;
 pub mod language;
 pub mod links;
 pub mod logging;
+pub mod mcp;
 pub mod navigation;
 pub mod semantic;
 pub mod server;
