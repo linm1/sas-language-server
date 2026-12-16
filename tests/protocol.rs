@@ -253,7 +253,7 @@ fn resolves_autocall_macros_and_follows_settings() {
     let diagnostics = client.diagnostics(&main_uri);
     let codes: Vec<&str> = diagnostics.iter().map(|diagnostic| diagnostic["code"].as_str().unwrap()).collect();
     assert_eq!(codes, ["SAS026", "SAS006"], "{diagnostics:?}");
-    assert!(diagnostics.iter().all(|diagnostic| diagnostic["severity"] == 3));
+    assert!(diagnostics.iter().all(|diagnostic| diagnostic["severity"] == 2), "{diagnostics:?}");
     let at = |line: u32| json!({ "textDocument": { "uri": main_uri }, "position": { "line": line, "character": 2 } });
     let definition = client.result("textDocument/definition", at(0));
     assert!(definition[0]["uri"].as_str().unwrap().ends_with("autocall/report.sas"));

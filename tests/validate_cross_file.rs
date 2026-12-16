@@ -1,5 +1,7 @@
-//! Checks SAS022 for a MERGE in a DATA step that calls a macro defined in another file of the workspace, through
-//! `validate_sas` of `sas-language-server --mcp` and through the diagnostics of the Language Server Protocol.
+//! Checks findings that depend on macros defined in another folder of the workspace, through `validate_sas` and
+//! `diagnose` of `sas-language-server --mcp` and through the diagnostics of the Language Server Protocol. These are
+//! SAS022 for a MERGE in a DATA step that calls a macro, SAS006 for macro variables that macro calls define, and
+//! SAS026 for a call of a macro that no file defines.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -41,15 +43,17 @@ struct Mcp {
 
 impl Mcp {
     fn start(root: &Path) -> Mcp {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_sas-language-server"))
-            .arg("--mcp")
-            .arg("--root")
-            .arg(root)
-            .env_remove("SAS_LANGUAGE_SERVER_SETTINGS")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+        Mcp::start_with(root, None)
+    }
+
+    /// Starts a server on a root, with the settings variable when `settings` is given.
+    fn start_with(root: &Path, settings: Option<&str>) -> Mcp {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sas-language-server"));
+        command.arg("--mcp").arg("--root").arg(root).env_remove("SAS_LANGUAGE_SERVER_SETTINGS");
+        if let Some(settings) = settings {
+            command.env("SAS_LANGUAGE_SERVER_SETTINGS", settings);
+        }
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let input = child.stdin.take().unwrap();
         let output = BufReader::new(child.stdout.take().unwrap());
         Mcp { child, input, output }
@@ -231,5 +235,145 @@ fn the_lsp_diagnostics_give_the_same_finding_whether_the_macro_file_is_open_or_o
         assert_eq!(found[0]["severity"], 2);
         lsp.finish();
     }
+    fs::remove_dir_all(root).unwrap();
+}
+
+const M_COUNT: &str = "%macro m_count(data=, mvar=nobs);\n  %global &mvar;\n  proc sql noprint;\n    select count(*) into :&mvar trimmed from &data;\n  quit;\n%mend m_count;\n";
+
+const M_META: &str = "%macro m_meta(prefix=bign);\n  data _null_;\n    set adsl;\n    call symputx(cats(\"&prefix\", trtn), n, \"G\");\n  run;\n%mend m_meta;\n";
+
+const CALLS: &str = "%m_count(data=adsl, mvar=N1);\n%m_meta(prefix=nm);\n%m_count(data=adsl);\n";
+
+const PUT: &str = "%put &n1 &nm1 &NM12 &nobs &n2 &bign1;\n";
+
+/// Text before the `%PUT` of the second program. It is 10 UTF-16 code units and 13 bytes long.
+const WIDE: &str = "/* é😀 */ ";
+
+const T2: &str = "%m_cnt(data=adsl);\n%m_count(data=adsl, mvar=n1);\n";
+
+const SAS026_MESSAGE: &str = "No file of the workspace or the autocall folders defines the macro %m_cnt";
+
+/// The workspace of the specification, with `tlf/u.sas` as `tlf/t.sas` with `WIDE` before the `%PUT`.
+fn macro_call_tree(name: &str) -> PathBuf {
+    let t = format!("{CALLS}{PUT}");
+    let u = format!("{CALLS}{WIDE}{PUT}");
+    let files = [("macros/m_count.sas", M_COUNT), ("macros/m_meta.sas", M_META), ("tlf/t.sas", t.as_str())];
+    let files = [&files[..], &[("tlf/u.sas", u.as_str()), ("tlf/t2.sas", T2)]].concat();
+    tree(name, &files)
+}
+
+/// The rule, severity, line, column, end line and end column of each finding of a result.
+fn spans(result: &Value) -> Vec<(String, String, u64, u64, u64, u64)> {
+    let findings = result["findings"].as_array().unwrap_or_else(|| panic!("no findings in {result}"));
+    findings
+        .iter()
+        .map(|finding| {
+            let text = |key: &str| finding[key].as_str().unwrap().to_string();
+            let number = |key: &str| finding[key].as_u64().unwrap();
+            (text("rule"), text("severity"), number("line"), number("column"), number("end_line"), number("end_column"))
+        })
+        .collect()
+}
+
+fn span(rule: &str, line: u64, column: u64, end_column: u64) -> (String, String, u64, u64, u64, u64) {
+    (rule.to_string(), "warning".to_string(), line, column, line, end_column)
+}
+
+#[test]
+fn validate_sas_reports_only_the_macro_variables_that_no_macro_call_defines() {
+    let root = macro_call_tree("macro-call-mcp");
+    let mut mcp = Mcp::start(&root);
+    // `&n2` covers columns 28 to 30 and `&bign1` 32 to 37 without the `&`. `WIDE` moves both by 10.
+    let expected = [("tlf/t.sas", 0), ("tlf/u.sas", 10)];
+    for (file, shift) in expected {
+        for arguments in [json!({ "file": file }), json!({ "file": file, "include_info": true })] {
+            let result = mcp.ok("validate_sas", arguments.clone());
+            let wanted = [span("SAS006", 4, 28 + shift, 30 + shift), span("SAS006", 4, 32 + shift, 37 + shift)];
+            assert_eq!(spans(&result), wanted, "{arguments}: {result}");
+            assert_eq!(result["summary"], json!({ "errors": 0, "warnings": 2, "info": 0 }), "{arguments}");
+            assert_eq!(result["valid"], true);
+        }
+    }
+    drop(mcp);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn validate_sas_reports_a_call_of_an_undefined_macro_as_a_warning() {
+    let root = macro_call_tree("sas026-mcp");
+    let mut mcp = Mcp::start(&root);
+    let result = mcp.ok("validate_sas", json!({ "file": "tlf/t2.sas" }));
+    assert_eq!(spans(&result), [span("SAS026", 1, 1, 7)], "{result}");
+    assert_eq!(result["findings"][0]["message"], SAS026_MESSAGE);
+    assert!(!result["findings"][0]["hint"].as_str().unwrap().is_empty());
+    assert_eq!(result["summary"], json!({ "errors": 0, "warnings": 1, "info": 0 }));
+    drop(mcp);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn diagnose_reports_sas006_and_sas026_as_warnings_of_the_workspace() {
+    let root = macro_call_tree("macro-call-diagnose");
+    let mut mcp = Mcp::start(&root);
+    let result = mcp.ok("diagnose", json!({}));
+    let files = result["files"].as_array().unwrap();
+    let mut names: Vec<&str> = files.iter().map(|file| file["file"].as_str().unwrap()).collect();
+    names.sort();
+    assert_eq!(names, ["tlf/t.sas", "tlf/t2.sas", "tlf/u.sas"], "{result}");
+    let file = |name: &str| files.iter().find(|file| file["file"] == name).unwrap();
+    assert_eq!((file("tlf/t.sas")["errors"].as_u64(), file("tlf/t.sas")["warnings"].as_u64()), (Some(0), Some(2)));
+    assert_eq!(spans(file("tlf/t.sas")), [span("SAS006", 4, 28, 30), span("SAS006", 4, 32, 37)]);
+    assert_eq!(spans(file("tlf/u.sas")), [span("SAS006", 4, 38, 40), span("SAS006", 4, 42, 47)]);
+    assert_eq!((file("tlf/t2.sas")["errors"].as_u64(), file("tlf/t2.sas")["warnings"].as_u64()), (Some(0), Some(1)));
+    assert_eq!(spans(file("tlf/t2.sas")), [span("SAS026", 1, 1, 7)]);
+    assert_eq!(file("tlf/t2.sas")["findings"][0]["message"], SAS026_MESSAGE);
+    let single = mcp.ok("diagnose", json!({ "file": "tlf/t.sas" }));
+    assert_eq!(spans(&single), [span("SAS006", 4, 28, 30), span("SAS006", 4, 32, 37)], "{single}");
+    drop(mcp);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_undefined_macro_variables_setting_turns_sas006_off() {
+    let root = macro_call_tree("macro-call-off");
+    let settings = json!({ "diagnostics": { "undefinedMacroVariables": false } }).to_string();
+    let mut mcp = Mcp::start_with(&root, Some(&settings));
+    for file in ["tlf/t.sas", "tlf/u.sas"] {
+        let result = mcp.ok("validate_sas", json!({ "file": file, "include_info": true }));
+        assert_eq!(spans(&result), [], "{file}: {result}");
+    }
+    let result = mcp.ok("diagnose", json!({}));
+    let files: Vec<&str> =
+        result["files"].as_array().unwrap().iter().map(|file| file["file"].as_str().unwrap()).collect();
+    assert_eq!(files, ["tlf/t2.sas"], "{result}");
+    drop(mcp);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_lsp_diagnostics_report_sas006_and_sas026_as_warnings_with_utf16_ranges() {
+    let root = macro_call_tree("macro-call-lsp");
+    let tlf = root.join("tlf");
+    let (t, u, t2) = (tlf.join("t.sas"), tlf.join("u.sas"), tlf.join("t2.sas"));
+    let range = |line: u32, start: u32, end: u32| json!({ "start": { "line": line, "character": start }, "end": { "line": line, "character": end } });
+    let lsp = Lsp::start(&root, &[t.as_path(), u.as_path(), t2.as_path()]);
+    // The LSP counts from 0, so the columns 28 to 30 and 32 to 37 are characters 27 to 29 and 31 to 36.
+    for (path, shift) in [(&t, 0), (&u, 10)] {
+        let found = lsp.rule_diagnostics(path, "SAS006");
+        let ranges: Vec<&Value> = found.iter().map(|diagnostic| &diagnostic["range"]).collect();
+        assert_eq!(
+            ranges,
+            [&range(3, 27 + shift, 29 + shift), &range(3, 31 + shift, 36 + shift)],
+            "{path:?}: {found:?}"
+        );
+        assert!(found.iter().all(|diagnostic| diagnostic["severity"] == 2), "{found:?}");
+    }
+    let found = lsp.rule_diagnostics(&t2, "SAS026");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["range"], range(0, 0, 6));
+    assert_eq!(found[0]["severity"], 2);
+    assert_eq!(found[0]["message"], SAS026_MESSAGE);
+    assert_eq!(lsp.rule_diagnostics(&t2, "SAS006"), Vec::<Value>::new());
+    lsp.finish();
     fs::remove_dir_all(root).unwrap();
 }
