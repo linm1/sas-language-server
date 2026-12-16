@@ -5,22 +5,61 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use lsp_types::{DiagnosticSeverity, Range};
+use lsp_types::{DiagnosticSeverity, Range, Url};
 use serde_json::{Value, json};
 
+use crate::analysis::FileSymbols;
 use crate::diagnostics::{Finding, LIMIT, Questions};
+use crate::roots::Roots;
 use crate::text::Encoding;
-use crate::workspace::{Workspace, parallel, read_symbols};
+use crate::workspace::{Workspace, parallel, parse_symbols};
 
-/// Returns the findings of a file that a report shows, which are at most 200 and without information and hints unless
-/// `include_info` is true.
+/// Returns the findings of a file that a report counts, which are without information and hints unless `include_info`
+/// is true.
 pub fn reported(findings: Vec<Finding>, include_info: bool) -> Vec<Finding> {
     let mut findings = findings;
     findings.retain(|finding| {
         include_info || matches!(finding.severity(), DiagnosticSeverity::ERROR | DiagnosticSeverity::WARNING)
     });
-    findings.truncate(LIMIT);
     findings
+}
+
+/// Returns at most 200 of the findings in the order of their positions, and true when some are left out. Errors are kept
+/// before warnings, and warnings before the rest.
+pub fn limited(findings: &[Finding]) -> (Vec<&Finding>, bool) {
+    let mut kept: Vec<&Finding> = findings.iter().collect();
+    let truncated = kept.len() > LIMIT;
+    if truncated {
+        kept.sort_by_key(|finding| (finding.severity(), finding.range.start));
+        kept.truncate(LIMIT);
+        kept.sort_by_key(|finding| finding.range.start);
+    }
+    (kept, truncated)
+}
+
+/// Reads a workspace file for the index by its real path, so that a link that changes afterwards leads nowhere else.
+/// Returns the content and true for a file inside the roots, and false for a file outside them that lies directly in one
+/// of the real `autocall` folders. Any other file is not read.
+pub fn read_source(path: &Path, roots: &Roots, autocall: &[PathBuf]) -> Option<(Vec<u8>, bool)> {
+    if let Some(real) = roots.real(path) {
+        return Some((fs::read(real).ok()?, true));
+    }
+    let real = fs::canonicalize(path).ok()?;
+    if !autocall.iter().any(|folder| real.parent() == Some(folder.as_path())) {
+        return None;
+    }
+    Some((fs::read(real).ok()?, false))
+}
+
+/// Returns the real paths of the autocall folders that exist.
+pub fn real_folders(folders: &[PathBuf]) -> Vec<PathBuf> {
+    folders.iter().filter_map(|folder| fs::canonicalize(folder).ok()).collect()
+}
+
+/// Returns the URI and symbols of the content of a file. A file outside the roots gives its macro definitions only.
+pub fn source_symbols(path: &Path, bytes: &[u8], inside: bool, encoding: Encoding) -> Option<(Url, FileSymbols)> {
+    let (uri, symbols) = parse_symbols(path, bytes, encoding)?;
+    Some((uri, if inside { symbols } else { symbols.macros_only() }))
 }
 
 /// Returns the name of a severity.
@@ -69,20 +108,16 @@ pub fn index_answers(workspace: &mut Workspace, files: &[PathBuf], questions: &Q
         return;
     }
     let encoding = workspace.encoding;
-    let found = parallel(files, |path| answering(path, questions, encoding));
+    let roots = &workspace.roots;
+    let autocall = real_folders(&workspace.settings.autocall_directories(roots.directories()));
+    let found = parallel(files, |path| {
+        let (bytes, inside) = read_source(path, roots, &autocall)?;
+        if !could_answer(&String::from_utf8_lossy(&bytes), questions) {
+            return None;
+        }
+        source_symbols(path, &bytes, inside, encoding)
+    });
     workspace.indexed.extend(found.into_iter().flatten());
-}
-
-fn answering(
-    path: &Path,
-    questions: &Questions,
-    encoding: Encoding,
-) -> Option<(lsp_types::Url, crate::analysis::FileSymbols)> {
-    let text = fs::read(path).ok()?;
-    if !could_answer(&String::from_utf8_lossy(&text), questions) {
-        return None;
-    }
-    read_symbols(path, encoding)
 }
 
 /// Returns true when a text can define one of the names that are asked for.

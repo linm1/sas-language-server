@@ -16,7 +16,7 @@ use crate::language::Dialect;
 use crate::roots::{self, Roots};
 use crate::settings::Settings;
 use crate::text::Encoding;
-use crate::validate::{finding_json, index_answers, reported, severity_name, summary};
+use crate::validate::{finding_json, index_answers, limited, reported, severity_name, summary};
 use crate::workspace::{Workspace, is_source_file, source_files, spelling_key};
 
 /// The agents whose hook input `--hook` reads.
@@ -117,13 +117,12 @@ struct Target {
     path: PathBuf,
 }
 
-/// Reads a file that is inside the roots.
-fn target(roots: &Roots, given: &str) -> Result<Target, String> {
-    let path = std::path::absolute(given).map_err(|error| format!("{given}: {error}"))?;
-    if !roots.contains(&path) {
-        return Err(roots::outside(given));
-    }
-    let bytes = std::fs::read(&path).map_err(|error| format!("{given}: {error}"))?;
+/// Reads a file that is inside the roots. A relative `given` is below `directory`, or else the current directory.
+fn target(roots: &Roots, directory: Option<&Path>, given: &str) -> Result<Target, String> {
+    let named = directory.map_or_else(|| PathBuf::from(given), |directory| directory.join(given));
+    let path = std::path::absolute(named).map_err(|error| format!("{given}: {error}"))?;
+    let real = roots.real(&path).ok_or_else(|| roots::outside(given))?;
+    let bytes = std::fs::read(real).map_err(|error| format!("{given}: {error}"))?;
     let uri = Url::from_file_path(&path).map_err(|()| format!("{given}: not a path of a file"))?;
     let text = String::from_utf8_lossy(&bytes).into_owned();
     let document = Document::new(uri, Dialect::from_path(&path), 0, text, Encoding::Utf16);
@@ -157,8 +156,9 @@ fn check(roots: Roots, settings: Settings, targets: &[Target], include_info: boo
 }
 
 fn lines(path: &str, findings: &[Finding]) -> String {
-    findings
-        .iter()
+    limited(findings)
+        .0
+        .into_iter()
         .map(|finding| {
             format!(
                 "{path}:{}:{}: {} {} {} (hint: {})\n",
@@ -183,7 +183,7 @@ fn command(options: &Options) -> ExitCode {
     let mut targets = Vec::new();
     let mut failed = false;
     for file in &options.files {
-        match target(&roots, &file.to_string_lossy()) {
+        match target(&roots, None, &file.to_string_lossy()) {
             Ok(target) => targets.push(target),
             Err(message) => {
                 eprintln!("sas-language-server: {message}");
@@ -200,7 +200,13 @@ fn command(options: &Options) -> ExitCode {
             .iter()
             .zip(&found)
             .map(|(target, findings)| {
-                json!({ "path": target.given, "findings": findings.iter().map(finding_json).collect::<Vec<_>>() })
+                let (kept, truncated) = limited(findings);
+                let kept: Vec<Value> = kept.into_iter().map(finding_json).collect();
+                let mut file = json!({ "path": target.given, "findings": kept });
+                if truncated {
+                    file["truncated"] = Value::from(true);
+                }
+                file
             })
             .collect();
         write_out(&format!("{}\n", json!({ "files": files, "summary": summary(found.iter().flatten()) })));
@@ -235,6 +241,28 @@ fn patch_paths_of_strings(value: &Value, paths: &mut Vec<String>) {
     }
 }
 
+/// The names of the Copilot tools that change files.
+const EDIT_TOOLS: [&str; 9] = [
+    "create",
+    "edit",
+    "create_file",
+    "replace_string_in_file",
+    "multi_replace_string_in_file",
+    "insert_edit_into_file",
+    "editFiles",
+    "apply_patch",
+    "write",
+];
+
+/// Returns the directory that the paths of a Codex patch are relative to: `workdir` of the tool input below `cwd`.
+fn patch_directory(input: &Value) -> Option<PathBuf> {
+    let workdir = input["tool_input"]["workdir"].as_str();
+    match (input["cwd"].as_str(), workdir) {
+        (Some(current), Some(workdir)) => Some(Path::new(current).join(workdir)),
+        (current, workdir) => current.or(workdir).map(PathBuf::from),
+    }
+}
+
 /// Returns the paths that the hook input of an agent names.
 fn hook_paths(agent: Agent, input: &Value) -> Vec<String> {
     let mut paths = Vec::new();
@@ -243,7 +271,10 @@ fn hook_paths(agent: Agent, input: &Value) -> Vec<String> {
         Agent::Claude => paths.extend(text(&input["tool_input"]["file_path"])),
         Agent::Codex => patch_paths_of_strings(&input["tool_input"], &mut paths),
         Agent::Copilot => {
-            for arguments in [&input["toolArgs"], &input["tool_input"]] {
+            // The hook runs after every tool, so the path of a tool that only reads is not an edit.
+            let tool = input["toolName"].as_str().or_else(|| input["tool_name"].as_str()).unwrap_or_default();
+            let edits = EDIT_TOOLS.iter().any(|name| tool.eq_ignore_ascii_case(name));
+            for arguments in [&input["toolArgs"], &input["tool_input"]].into_iter().filter(|_| edits) {
                 // The arguments can arrive as an object or as the JSON text of one.
                 let parsed = match arguments {
                     Value::String(json) => serde_json::from_str::<Value>(json).unwrap_or_else(|_| arguments.clone()),
@@ -252,8 +283,12 @@ fn hook_paths(agent: Agent, input: &Value) -> Vec<String> {
                 if let Value::String(patch) = &parsed {
                     patch_paths(patch, &mut paths);
                 }
-                for field in ["filePath", "file_path", "path"] {
-                    paths.extend(text(&parsed[field]));
+                let listed = ["replacements", "files"].iter().filter_map(|list| parsed[*list].as_array()).flatten();
+                for item in std::iter::once(&parsed).chain(listed) {
+                    paths.extend(text(item));
+                    for field in ["filePath", "file_path", "path"] {
+                        paths.extend(text(&item[field]));
+                    }
                 }
                 if let Value::String(patch) = &parsed["input"] {
                     patch_paths(patch, &mut paths);
@@ -279,11 +314,14 @@ fn hook(options: &Options, agent: Agent) -> ExitCode {
     let Ok(input) = serde_json::from_slice::<Value>(bytes) else { return ExitCode::SUCCESS };
     let roots = Roots::new(&options.roots);
     // A path that is outside the roots or cannot be read is not checked.
-    let targets: Vec<Target> = hook_paths(agent, &input).iter().filter_map(|path| target(&roots, path).ok()).collect();
+    let directory = if agent == Agent::Codex { patch_directory(&input) } else { None };
+    let targets: Vec<Target> =
+        hook_paths(agent, &input).iter().filter_map(|path| target(&roots, directory.as_deref(), path).ok()).collect();
     if targets.is_empty() {
         return ExitCode::SUCCESS;
     }
-    let found = check(roots, Settings::from_environment(), &targets, false);
+    // Without the warning of `from_environment`, because a hook writes nothing but findings.
+    let found = check(roots, Settings::try_from_environment().unwrap_or_default(), &targets, false);
     let text: String = targets.iter().zip(&found).map(|(target, findings)| lines(&target.given, findings)).collect();
     match agent {
         Agent::Claude | Agent::Codex if !text.is_empty() => {

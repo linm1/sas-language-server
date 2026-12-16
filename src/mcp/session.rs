@@ -101,23 +101,34 @@ impl Session {
         RequestId::from(self.next_request)
     }
 
-    /// Returns the absolute path of a `file` argument, which has to be inside a root. A relative path is joined to the
-    /// first root without resolving any component.
+    /// Returns the absolute path of a `file` argument, which has to be inside a root.
     pub(super) fn resolve(&self, file: &str) -> Result<PathBuf, String> {
+        let path = self.locate(file)?;
+        if !self.roots.contains(&path) {
+            return Err(roots::outside(file));
+        }
+        Ok(path)
+    }
+
+    /// Returns the path that a `file` argument names, without a check of the roots. A relative path is joined to the
+    /// first root under which it exists (else the first root), without resolving any component.
+    pub(super) fn locate(&self, file: &str) -> Result<PathBuf, String> {
         let path = if file.starts_with("file:") {
             Url::parse(file)
                 .ok()
                 .and_then(|uri| uri.to_file_path().ok())
                 .ok_or_else(|| format!("Invalid arguments: `file` is not a file: URI of a path: {file}"))?
         } else {
-            match self.roots.directories().first() {
-                Some(root) if Path::new(file).is_relative() => root.join(file),
+            let directories = self.roots.directories();
+            match directories.first() {
+                Some(first) if Path::new(file).is_relative() => directories
+                    .iter()
+                    .map(|root| root.join(file))
+                    .find(|path| path.exists())
+                    .unwrap_or_else(|| first.join(file)),
                 _ => PathBuf::from(file),
             }
         };
-        if !self.roots.contains(&path) {
-            return Err(roots::outside(file));
-        }
         Ok(path)
     }
 

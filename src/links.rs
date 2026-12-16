@@ -47,7 +47,12 @@ fn link(document: &Document, string: Node, base: Option<&Path>, roots: Option<&R
     }
     let path = PathBuf::from(inner);
     let resolved = if path.is_absolute() { path } else { base?.join(path) };
-    if roots.is_some_and(|roots| !roots.contains(&resolved)) || !resolved.exists() {
+    // With roots, the real path is the one that is checked and looked up.
+    let exists = match roots {
+        Some(roots) => roots.real(&resolved).is_some_and(|real| real.exists()),
+        None => resolved.exists(),
+    };
+    if !exists {
         return None;
     }
     let start = string.start_byte() + 1;

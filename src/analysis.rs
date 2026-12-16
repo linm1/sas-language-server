@@ -119,6 +119,19 @@ impl FileSymbols {
         }
     }
 
+    /// Returns the symbols that only name the macro definitions of the file with their signatures.
+    pub fn macros_only(self) -> FileSymbols {
+        let definitions = self
+            .occurrences
+            .into_iter()
+            .filter(|occurrence| occurrence.definition && occurrence.kind == SymbolKind::Macro)
+            .map(|occurrence| Occurrence { documentation: None, ..occurrence })
+            .collect();
+        let mut symbols = FileSymbols::new(definitions, Vec::new(), false);
+        symbols.macros = self.macros;
+        symbols
+    }
+
     /// Returns the definitions of the file.
     pub fn definitions(&self) -> impl Iterator<Item = &Occurrence> {
         self.occurrences.iter().filter(|occurrence| occurrence.definition)

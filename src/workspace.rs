@@ -137,9 +137,13 @@ impl Workspace {
 
 /// Reads and parses a file and returns its URI and symbols, or nothing when it cannot be read.
 pub fn read_symbols(path: &Path, encoding: Encoding) -> Option<(Url, FileSymbols)> {
+    parse_symbols(path, &fs::read(path).ok()?, encoding)
+}
+
+/// Parses the content of a file and returns its URI and symbols.
+pub fn parse_symbols(path: &Path, bytes: &[u8], encoding: Encoding) -> Option<(Url, FileSymbols)> {
     let uri = Url::from_file_path(path).ok()?;
-    let bytes = fs::read(path).ok()?;
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let text = String::from_utf8_lossy(bytes).into_owned();
     let document = Document::new(uri.clone(), Dialect::from_path(path), 0, text, encoding);
     Some((uri, document.symbols))
 }

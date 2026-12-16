@@ -45,21 +45,25 @@ impl Settings {
     /// gives the default settings, and a value that is not a JSON object or does not decode gives the default settings
     /// and a warning.
     pub fn from_environment() -> Settings {
-        let Some(text) = std::env::var_os(SETTINGS_VARIABLE) else { return Settings::default() };
+        Settings::try_from_environment().unwrap_or_else(|error| {
+            logging::warn(format_args!("{SETTINGS_VARIABLE} is ignored because it does not decode: {error}"));
+            Settings::default()
+        })
+    }
+
+    /// As `from_environment`, with the error of a value that does not decode in place of the warning.
+    pub fn try_from_environment() -> Result<Settings, String> {
+        let Some(text) = std::env::var_os(SETTINGS_VARIABLE) else { return Ok(Settings::default()) };
         let text = text.to_string_lossy();
         if text.trim().is_empty() {
-            return Settings::default();
+            return Ok(Settings::default());
         }
-        let decoded = serde_json::from_str::<Value>(&text).map_err(|error| error.to_string()).and_then(|value| {
+        serde_json::from_str::<Value>(&text).map_err(|error| error.to_string()).and_then(|value| {
             if value.is_object() {
                 Settings::decode(&value).map_err(|error| error.to_string())
             } else {
                 Err("the value is not a JSON object".to_string())
             }
-        });
-        decoded.unwrap_or_else(|error| {
-            logging::warn(format_args!("{SETTINGS_VARIABLE} is ignored because it does not decode: {error}"));
-            Settings::default()
         })
     }
 

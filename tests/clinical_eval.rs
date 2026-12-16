@@ -304,6 +304,9 @@ fn clinical_eval() {
     let report = check(&clean_root, "warning", &names)
         .unwrap_or_else(|error| panic!("`check` is not implemented or does not follow the contract: {error}"));
     let clean = findings(&report);
+    // The baseline has exactly one entry for each program, so that none can drop out of the gate on clean files.
+    assert_eq!(report["files"].as_array().map(Vec::len), Some(names.len()), "one entry per clean program");
+    assert!(names.iter().all(|name| clean.contains_key(name)), "a clean program is missing from the report");
 
     let results = execute(&work, &sources, &seeds);
 

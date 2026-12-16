@@ -319,6 +319,8 @@ The hook configuration files are `.claude/settings.json`, `.codex/hooks.json`, `
 
 ## Limitations
 
+- An edit that keeps the size and modification time of a file, or one made through another hard link, is not seen until the stamp of the file changes.
+- `FIRST.` and `LAST.` variables written as name literals, such as `'first.x'n`, are not checked by SAS021.
 - No macro is expanded. Code that a macro generates is not analysed, and a name that contains a macro reference is not resolved.
 - The variables of a data set are known only when a step of the workspace creates it or it is one of the built-in SASHELP data sets. Procedures other than PROC SORT and PROC SQL are not followed.
 - The descriptions of built-in elements are short summaries. They cover the common functions, procedures and statements, not every one.

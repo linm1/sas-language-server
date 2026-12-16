@@ -32,13 +32,20 @@ impl Roots {
     /// Returns true when a path is inside a root, whether it exists or not. A relative path is relative to the
     /// current directory.
     pub fn contains(&self, path: &Path) -> bool {
-        let Ok(path) = std::path::absolute(path) else { return false };
+        self.real(path).is_some()
+    }
+
+    /// Returns the real path of a path that `contains`. Reading the real path keeps a link that changes after the check
+    /// from leading elsewhere.
+    pub fn real(&self, path: &Path) -> Option<PathBuf> {
+        let path = std::path::absolute(path).ok()?;
         // Asking the file system about a network share contacts its server, so a share or device that holds no root
         // is outside without a look.
         if is_remote(&path) && !self.shares_prefix(&path) {
-            return false;
+            return None;
         }
-        real_path(&path, 0).is_some_and(|real| self.real.iter().any(|root| real.starts_with(root)))
+        // A real path on a share or device that holds no root starts with no real root, so it is left out here too.
+        real_path(&path, 0).filter(|real| self.real.iter().any(|root| real.starts_with(root)))
     }
 
     fn shares_prefix(&self, path: &Path) -> bool {

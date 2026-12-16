@@ -16,11 +16,12 @@ use crate::document::Document;
 use crate::language::Dialect;
 use crate::roots::{self, Roots};
 use crate::server::Server;
-use crate::workspace::{Stamp, list_sources, parallel, read_symbols, spelling_key};
+use crate::validate::{read_source, real_folders, source_symbols};
+use crate::workspace::{Stamp, list_sources, parallel, spelling_key};
 
-/// Returns the stamp of a path, or nothing when it is not a regular file.
-fn stamp(path: &Path) -> Option<Stamp> {
-    fs::metadata(path).ok().filter(|metadata| metadata.is_file()).map(|metadata| Stamp::of(&metadata))
+/// Returns the stamp of a path, or nothing when it is not a regular file inside the roots.
+fn stamp(roots: &Roots, path: &Path) -> Option<Stamp> {
+    fs::metadata(roots.real(path)?).ok().filter(|metadata| metadata.is_file()).map(|metadata| Stamp::of(&metadata))
 }
 
 /// The stamps of the files that a language server state has read.
@@ -50,7 +51,7 @@ impl Documents {
     /// content cannot be read unless it is open with the text of an earlier read.
     pub fn open(&mut self, server: &mut Server, path: &Path) -> Result<Url, String> {
         let missing = || format!("File not found: {}", path.display());
-        let current = stamp(path).ok_or_else(missing)?;
+        let current = stamp(&server.workspace().roots, path).ok_or_else(missing)?;
         let spelling = self.spelling(path);
         let uri = Url::from_file_path(&spelling).map_err(|()| missing())?;
         let is_open = server.workspace().open.contains_key(&uri);
@@ -111,7 +112,13 @@ impl Documents {
             }
         }
         let encoding = server.workspace().encoding;
-        for (path, read) in changed.iter().zip(parallel(&changed, |path| read_symbols(path, encoding))) {
+        let roots = server.workspace().roots.clone();
+        let autocall = real_folders(server.autocall_directories());
+        let found = parallel(&changed, |path| {
+            let (bytes, inside) = read_source(path, &roots, &autocall)?;
+            source_symbols(path, &bytes, inside, encoding)
+        });
+        for (path, read) in changed.iter().zip(found) {
             match read {
                 Some((uri, symbols)) => {
                     server.workspace_mut().indexed.insert(uri, symbols);
@@ -142,12 +149,12 @@ impl Documents {
     }
 
     /// Reads the open documents whose files changed or whose last read failed, and closes those whose files are
-    /// gone. A document whose file cannot be read keeps its text.
+    /// gone or now lead outside the roots. A document whose file cannot be read keeps its text.
     fn refresh_open(&mut self, server: &mut Server) {
         let open: Vec<(Url, Option<Stamp>)> = self.open.iter().map(|(uri, found)| (uri.clone(), *found)).collect();
         for (uri, previous) in open {
             let path = uri.to_file_path().ok();
-            let current = path.as_deref().and_then(stamp);
+            let current = path.as_deref().and_then(|path| stamp(&server.workspace().roots, path));
             match (path, current) {
                 (Some(path), Some(current)) => {
                     if previous != Some(current) {
@@ -165,7 +172,8 @@ impl Documents {
     /// Reads a file into an open document and records its stamp. It returns false when the file cannot be read, and
     /// then an open document of the file keeps its text and gets no stamp, so the next call reads it again.
     fn load(&mut self, server: &mut Server, path: &Path, uri: &Url, found: Stamp) -> bool {
-        let Ok(bytes) = fs::read(path) else {
+        let real = server.workspace().roots.real(path);
+        let Some(bytes) = real.and_then(|real| fs::read(real).ok()) else {
             if let Some(previous) = self.open.get_mut(uri) {
                 *previous = None;
             }

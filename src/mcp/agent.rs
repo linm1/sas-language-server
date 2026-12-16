@@ -1,5 +1,6 @@
 //! The tools of the agent surface, which count lines and columns from 1 with columns in UTF-16 code units.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -16,8 +17,9 @@ use super::tools::AgentTool;
 use crate::diagnostics::{self, Finding};
 use crate::document::Document;
 use crate::language::Dialect;
+use crate::roots::{self, Roots};
 use crate::text::{Encoding, LineIndex};
-use crate::validate::{finding_json, reported, summary};
+use crate::validate::{finding_json, limited, reported, summary};
 use crate::workspace::parallel;
 
 /// The name of the document of code that goes into no file. No file can have it.
@@ -36,15 +38,28 @@ fn document(path: &Path, text: String) -> Result<Document, String> {
     Ok(Document::new(uri, Dialect::from_path(path), 0, text, Encoding::Utf16))
 }
 
-fn read(path: &Path) -> Result<String, String> {
-    let bytes = fs::read(path).map_err(|_| format!("File not found: {}", path.display()))?;
+/// Reads a file that the check of the roots, made here right before the read, lets through.
+fn read(roots: &Roots, path: &Path, given: &str) -> Result<String, String> {
+    let real = roots.real(path).ok_or_else(|| roots::outside(given))?;
+    let bytes = fs::read(real).map_err(|_| format!("File not found: {}", path.display()))?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Returns the result of validate_sas. The counts are of every finding, also of those that the limit leaves out.
 fn result(findings: &[Finding]) -> Value {
     let counts = summary(findings);
-    let findings: Vec<Value> = findings.iter().map(finding_json).collect();
-    json!({ "valid": counts["errors"] == 0, "summary": counts, "findings": findings })
+    let mut result = json!({ "valid": counts["errors"] == 0, "summary": counts });
+    add_findings(&mut result, findings);
+    result
+}
+
+/// Adds `findings` to a result, and `truncated` when the limit leaves some out.
+fn add_findings(result: &mut Value, findings: &[Finding]) {
+    let (kept, truncated) = limited(findings);
+    result["findings"] = kept.into_iter().map(finding_json).collect();
+    if truncated {
+        result["truncated"] = Value::from(true);
+    }
 }
 
 /// A text that validate_sas checked, with what its result depends on.
@@ -77,7 +92,8 @@ impl Session {
                     "textDocument/references",
                     json!({ "context": { "includeDeclaration": true } }),
                 )?;
-                Ok(locations.unwrap_or_default().iter().map(|location| self.location(location)).collect())
+                let locations = self.inside_roots(locations.unwrap_or_default(), |location| &location.uri);
+                Ok(locations.iter().map(|location| self.location(location)).collect())
             }
             AgentTool::RenameEdits => self.rename_edits(arguments),
             AgentTool::Outline => {
@@ -150,6 +166,12 @@ impl Session {
         relative.unwrap_or(path).to_string_lossy().replace('\\', "/")
     }
 
+    /// Returns a path relative to the root that contains it.
+    fn below_its_root(&self, path: &Path) -> String {
+        let relative = self.roots.directories().iter().find_map(|root| path.strip_prefix(root).ok());
+        relative.unwrap_or(path).to_string_lossy().replace('\\', "/")
+    }
+
     fn location(&self, location: &Location) -> Value {
         let mut value = one_based(location.range);
         value["file"] = Value::from(self.shown(&location.uri));
@@ -166,8 +188,8 @@ impl Session {
                 state.documents.refresh(&mut state.server);
                 let request = Request::new(id, "workspace/symbol".into(), json!({ "query": query }));
                 let symbols: Option<Vec<SymbolInformation>> = respond(state.server.handle_request(request))?;
-                Ok(symbols
-                    .unwrap_or_default()
+                Ok(self
+                    .inside_roots(symbols.unwrap_or_default(), |symbol| &symbol.location.uri)
                     .iter()
                     .map(|symbol| {
                         let mut value = self.location(&symbol.location);
@@ -184,19 +206,33 @@ impl Session {
                     Value::Array(_) => serde_json::from_value(found).map_err(|error| error.to_string())?,
                     _ => vec![serde_json::from_value(found).map_err(|error| error.to_string())?],
                 };
+                let locations = self.inside_roots(locations, |location| &location.uri);
                 Ok(locations.iter().map(|location| self.location(location)).collect())
             }
             _ => Err("Invalid arguments: give either `query`, or `file`, `line` and `column`.".to_string()),
         }
     }
 
+    /// Keeps the items of the files whose real path is inside a root.
+    fn inside_roots<T>(&self, items: Vec<T>, uri: impl Fn(&T) -> &Url) -> Vec<T> {
+        let mut known: HashMap<Url, bool> = HashMap::new();
+        items
+            .into_iter()
+            .filter(|item| {
+                let inside = || uri(item).to_file_path().is_ok_and(|path| self.roots.contains(&path));
+                *known.entry(uri(item).clone()).or_insert_with(inside)
+            })
+            .collect()
+    }
+
     fn rename_edits(&mut self, arguments: &Arguments) -> Result<Value, String> {
         let new_name = text(arguments, "new_name").unwrap_or_default();
         let edit: Option<WorkspaceEdit> =
             self.at_position(arguments, "textDocument/rename", json!({ "newName": new_name }))?;
-        let mut files: Vec<(String, Vec<TextEdit>)> = edit
-            .and_then(|edit| edit.changes)
-            .unwrap_or_default()
+        let changes: Vec<(Url, Vec<TextEdit>)> =
+            edit.and_then(|edit| edit.changes).unwrap_or_default().into_iter().collect();
+        let mut files: Vec<(String, Vec<TextEdit>)> = self
+            .inside_roots(changes, |(uri, _)| uri)
             .into_iter()
             .map(|(uri, edits)| (self.shown(&uri), edits))
             .collect();
@@ -235,10 +271,10 @@ impl Session {
 
     /// Returns the result of a file.
     fn validate_file(&mut self, file: &str, include_info: bool) -> Result<Value, String> {
-        let resolved = self.resolve(file)?;
+        let located = self.locate(file)?;
         // The index spells a file as its listing does, and so has to the document, which replaces the indexed file.
-        let path: PathBuf = std::path::absolute(&resolved).unwrap_or(resolved);
-        let content = read(&path)?;
+        let path: PathBuf = std::path::absolute(&located).unwrap_or(located);
+        let content = read(&self.roots, &path, file)?;
         self.checked(path, content, None, include_info)
     }
 
@@ -313,9 +349,9 @@ impl Session {
     ) -> Result<Value, String> {
         let (path, mut before) = match context {
             Some(file) => {
-                let resolved = self.resolve(file)?;
-                let path = std::path::absolute(&resolved).unwrap_or(resolved);
-                let content = read(&path)?;
+                let located = self.locate(file)?;
+                let path = std::path::absolute(&located).unwrap_or(located);
+                let content = read(&self.roots, &path, file)?;
                 (path, content)
             }
             None => {
@@ -345,22 +381,13 @@ impl Session {
     fn diagnose_workspace(&mut self) -> Result<Value, String> {
         self.refresh_validator();
         let state = self.validator();
-        let autocall = state.server.autocall_directories();
-        let roots = state.server.roots();
-        let mut paths: Vec<PathBuf> = state
-            .documents
-            .indexed_files()
-            // The files of the autocall folders outside the roots are read for their macros only.
-            .filter(|path| {
-                roots.iter().any(|root| path.starts_with(root))
-                    || !autocall.iter().any(|directory| path.starts_with(directory))
-            })
-            .cloned()
-            .collect();
+        let mut paths: Vec<PathBuf> = state.documents.indexed_files().cloned().collect();
         paths.sort();
         let workspace = state.server.workspace();
         let found = parallel(&paths, |path| {
-            let document = document(path, read(path).ok()?).ok()?;
+            // Only a file whose real path is inside a root is a file of the workspace, however it is spelled.
+            let content = read(&workspace.roots, path, "").ok()?;
+            let document = document(path, content).ok()?;
             Some(reported(diagnostics::findings(workspace, &document), false))
         });
         let files: Vec<Value> = paths
@@ -369,13 +396,13 @@ impl Session {
             .filter_map(|(path, found)| {
                 let found = found.filter(|found| !found.is_empty())?;
                 let counts = summary(&found);
-                let findings: Vec<Value> = found.iter().map(finding_json).collect();
-                Some(json!({
-                    "file": self.relative(path),
+                let mut entry = json!({
+                    "file": self.below_its_root(path),
                     "errors": counts["errors"],
                     "warnings": counts["warnings"],
-                    "findings": findings,
-                }))
+                });
+                add_findings(&mut entry, &found);
+                Some(entry)
             })
             .collect();
         Ok(json!({ "files": files }))

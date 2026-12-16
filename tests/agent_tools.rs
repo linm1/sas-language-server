@@ -23,17 +23,23 @@ impl Mcp {
         for (file, text) in files {
             fs::write(root.join(file), text).unwrap();
         }
-        let mut child = Command::new(env!("CARGO_BIN_EXE_sas-language-server"))
-            .args(["--mcp", "--root"])
-            .arg(&root)
-            .env_remove("SAS_LANGUAGE_SERVER_SETTINGS")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+        Mcp::serve(root.clone(), &[root], None)
+    }
+
+    /// Starts a server on roots, with the settings variable when `settings` is given. `base` is removed at the end.
+    fn serve(base: PathBuf, roots: &[PathBuf], settings: Option<&str>) -> Mcp {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_sas-language-server"));
+        command.arg("--mcp").env_remove("SAS_LANGUAGE_SERVER_SETTINGS");
+        for root in roots {
+            command.arg("--root").arg(root);
+        }
+        if let Some(settings) = settings {
+            command.env("SAS_LANGUAGE_SERVER_SETTINGS", settings);
+        }
+        let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let input = child.stdin.take().unwrap();
         let output = BufReader::new(child.stdout.take().unwrap());
-        Mcp { child, input, output, root }
+        Mcp { child, input, output, root: base }
     }
 
     fn call(&mut self, tool: &str, arguments: Value) -> Value {
@@ -201,4 +207,146 @@ fn navigates_with_one_based_positions() {
     assert!(explained["text"].as_str().unwrap().to_lowercase().contains("report"), "{explained}");
     assert!(mcp.error("find_symbol", json!({ "file": "main.sas" })).starts_with("Invalid arguments: "));
     assert!(Path::new(&mcp.root).join("main.sas").exists());
+}
+
+/// Returns a new directory with the files, whose folders are created.
+fn tree(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let base = std::env::temp_dir().join(format!("sas-agent-tools-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    for (file, text) in files {
+        let path = base.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    base
+}
+
+/// Makes `link` a junction, or a symbolic link elsewhere, to the directory `target`, replacing an earlier link.
+fn link(link: &Path, target: &Path) {
+    #[cfg(windows)]
+    {
+        let _ = fs::remove_dir(link);
+        let made = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+    #[cfg(unix)]
+    {
+        let _ = fs::remove_file(link);
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+}
+
+/// A file outside every root, longer than the files inside, so that its stamp differs from theirs.
+const SECRET: &str = "%let secret_variable = 1;\ndata secretlib.secret_table; run;\n%macro secret_macro; %mend;\n\
+                      proc sort data=a; run;\n";
+
+#[test]
+fn closes_a_document_whose_junction_now_leads_outside_the_roots() {
+    let base = tree("retarget", &[("root/inner/x.sas", "data a; run;\n"), ("outside/x.sas", SECRET)]);
+    let root = base.join("root");
+    link(&root.join("link"), &root.join("inner"));
+    let mut mcp = Mcp::serve(base.clone(), std::slice::from_ref(&root), None);
+    mcp.ok("sas_document_symbols", json!({ "file": "link/x.sas" }));
+    link(&root.join("link"), &base.join("outside"));
+    assert_eq!(mcp.ok("sas_workspace_symbols", json!({ "query": "secret" })), json!([]));
+    assert!(mcp.error("sas_hover", json!({ "file": "link/x.sas", "line": 0, "character": 0 })).contains("outside"));
+}
+
+#[test]
+fn does_not_read_a_root_that_was_retargeted_to_an_outside_folder() {
+    let base = tree("root-retarget", &[("inner/x.sas", "data a; run;\n"), ("outside/y.sas", SECRET)]);
+    let root = base.join("root");
+    link(&root, &base.join("inner"));
+    let mut mcp = Mcp::serve(base.clone(), std::slice::from_ref(&root), None);
+    mcp.ok("sas_workspace_symbols", json!({ "query": "" }));
+    assert_eq!(mcp.ok("diagnose", json!({})), json!({ "files": [] }));
+    link(&root, &base.join("outside"));
+    assert_eq!(mcp.ok("sas_workspace_symbols", json!({ "query": "secret" })), json!([]));
+    assert_eq!(mcp.ok("find_symbol", json!({ "query": "secret" })), json!([]));
+    assert_eq!(mcp.ok("diagnose", json!({})), json!({ "files": [] }));
+}
+
+#[test]
+fn an_autocall_folder_outside_the_roots_gives_macro_definitions_only() {
+    let calls = "%secret_macro(q=1)\n%put &secret_variable;\nfootnote '&secret_variable';\n";
+    let base = tree("autocall-outside", &[("root/calls.sas", calls), ("autocall/secret_macro.sas", SECRET)]);
+    let settings = json!({ "autocall": [base.join("autocall")] }).to_string();
+    let mut mcp = Mcp::serve(base.clone(), &[base.join("root")], Some(&settings));
+    let result = mcp.ok("validate_sas", json!({ "file": "calls.sas", "include_info": true }));
+    assert_eq!(places(&result), [place("SAS027", 1, 15), place("SAS006", 2, 7)], "{result}");
+    assert_eq!(mcp.ok("find_symbol", json!({ "query": "secret" })), json!([]));
+    assert_eq!(mcp.ok("find_symbol", json!({ "file": "calls.sas", "line": 1, "column": 3 })), json!([]));
+    assert_eq!(mcp.ok("sas_workspace_symbols", json!({ "query": "secret_table" })), json!([]));
+    assert_eq!(
+        mcp.ok("sas_workspace_symbols", json!({ "query": "secret_variable" }))
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|symbol| symbol["location"]["uri"].as_str().unwrap().contains("autocall/"))
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn leaves_out_an_autocall_folder_that_a_link_inside_a_root_leads_to() {
+    let base = tree("autocall-link", &[("root/a.sas", "data a; run;\n"), ("autocall/secret_macro.sas", SECRET)]);
+    let root = base.join("root");
+    link(&root.join("link"), &base.join("autocall"));
+    let mut mcp = Mcp::serve(base.clone(), std::slice::from_ref(&root), Some(r#"{"autocall":["link"]}"#));
+    assert_eq!(mcp.ok("diagnose", json!({})), json!({ "files": [] }));
+    assert_eq!(mcp.ok("find_symbol", json!({ "query": "secret" })), json!([]));
+}
+
+#[test]
+fn diagnoses_the_files_of_every_root_with_relative_paths() {
+    let bad = "proc sort data=a; run;\n";
+    let base = tree("two-roots", &[("one/a.sas", bad), ("two/sub/b.sas", bad)]);
+    let mut mcp = Mcp::serve(base.clone(), &[base.join("one"), base.join("two")], None);
+    let result = mcp.ok("diagnose", json!({}));
+    let files: Vec<&str> =
+        result["files"].as_array().unwrap().iter().map(|file| file["file"].as_str().unwrap()).collect();
+    assert_eq!(files, ["a.sas", "sub/b.sas"]);
+}
+
+#[test]
+fn takes_back_a_relative_path_of_the_second_root() {
+    let bad = "proc sort data=a; run;\n";
+    let base = tree("second-root", &[("one/a.sas", "data a; run;\n"), ("two/sub/b.sas", bad)]);
+    let mut mcp = Mcp::serve(base.clone(), &[base.join("one"), base.join("two")], None);
+    let result = mcp.ok("validate_sas", json!({ "file": "sub/b.sas" }));
+    assert_eq!(result["valid"], false, "{result}");
+    assert_eq!(mcp.ok("outline", json!({ "file": "sub/b.sas" })).as_array().map(Vec::len), Some(1));
+}
+
+#[test]
+fn renames_and_references_leave_out_an_autocall_folder_outside_the_roots() {
+    let calls = "%secret_macro(q=1)\n";
+    let base = tree("rename-outside", &[("root/calls.sas", calls), ("autocall/secret_macro.sas", SECRET)]);
+    let settings = json!({ "autocall": [base.join("autocall")] }).to_string();
+    let mut mcp = Mcp::serve(base.clone(), &[base.join("root")], Some(&settings));
+    let position = json!({ "file": "calls.sas", "line": 1, "column": 3 });
+    let mut rename = position.clone();
+    rename["new_name"] = json!("other_macro");
+    for result in [mcp.ok("references", position), mcp.ok("rename_edits", rename)] {
+        let outside =
+            result.as_array().unwrap().iter().filter(|item| item["file"].as_str().unwrap().contains("autocall"));
+        assert_eq!(outside.count(), 0, "{result}");
+    }
+}
+
+#[test]
+fn an_error_after_200_warnings_makes_a_result_invalid() {
+    let text = "data a; goto x; run;\n".repeat(250) + "proc sort data=a; run;\n";
+    let mut mcp = Mcp::start("truncated", &[("many.sas", &text), ("good.sas", "data a; run;\n")]);
+    let result = mcp.ok("validate_sas", json!({ "file": "many.sas" }));
+    assert_eq!(result["valid"], false);
+    assert_eq!(result["summary"], json!({ "errors": 1, "warnings": 250, "info": 0 }));
+    assert_eq!(result["truncated"], true);
+    assert_eq!(places(&result).len(), 200);
+    assert_eq!(places(&result).last(), Some(&place("SAS010", 251, 6)));
+    let entry = &mcp.ok("diagnose", json!({}))["files"][0];
+    assert_eq!((entry["errors"].as_u64(), entry["warnings"].as_u64()), (Some(1), Some(250)));
+    assert_eq!(entry["truncated"], true);
+    assert_eq!(mcp.ok("validate_sas", json!({ "file": "good.sas" })).get("truncated"), None);
 }

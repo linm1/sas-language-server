@@ -31,10 +31,19 @@ fn fixtures(name: &str) -> (PathBuf, PathBuf) {
 /// Runs the executable in a directory with standard input, and returns the exit code, standard output and standard
 /// error.
 fn run(directory: &Path, arguments: &[&str], input: &str) -> (i32, String, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_sas-language-server"))
+    run_with(directory, arguments, input, None)
+}
+
+/// As `run`, with the settings variable when `settings` is given.
+fn run_with(directory: &Path, arguments: &[&str], input: &str, settings: Option<&str>) -> (i32, String, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sas-language-server"));
+    command.env_remove("SAS_LANGUAGE_SERVER_SETTINGS");
+    if let Some(settings) = settings {
+        command.env("SAS_LANGUAGE_SERVER_SETTINGS", settings);
+    }
+    let mut child = command
         .args(arguments)
         .current_dir(directory)
-        .env_remove("SAS_LANGUAGE_SERVER_SETTINGS")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -221,5 +230,99 @@ fn hooks_say_nothing_about_their_own_problems() {
     ] {
         assert_eq!(run(&root, &arguments, &bad), silent(), "{arguments:?}");
     }
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn an_error_after_200_warnings_is_not_lost() {
+    let (base, root) = fixtures("truncated");
+    let text = "data a; goto x; run;\n".repeat(250) + "proc sort data=a; run;\n";
+    fs::write(root.join("many.sas"), text).unwrap();
+    let (code, stdout, _) = run(&root, &["check", "--format", "json", "--fail-on", "error", "many.sas"], "");
+    assert_eq!(code, 1);
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["summary"], json!({ "errors": 1, "warnings": 250, "info": 0 }));
+    let findings = report["files"][0]["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 200);
+    assert_eq!(findings.last().unwrap()["rule"], "SAS010");
+    assert_eq!(report["files"][0]["truncated"], true);
+    let (code, _, stderr) = run(&root, &["check", "--hook", "claude"], &claude_input(&root, &root.join("many.sas")));
+    assert_eq!(code, 2);
+    assert!(stderr.contains("error SAS010 "), "{stderr}");
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn codex_hook_resolves_patch_paths_against_the_directory_of_the_payload() {
+    let (base, root) = fixtures("codex-cwd");
+    let sub = root.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("nested.sas"), BAD).unwrap();
+    let patch = "*** Begin Patch\n*** Update File: nested.sas\n*** End Patch\n";
+    for input in [
+        json!({ "cwd": sub, "tool_input": { "command": patch } }),
+        json!({ "cwd": root, "tool_input": { "command": patch, "workdir": "sub" } }),
+        json!({ "cwd": root, "tool_input": { "command": patch, "workdir": sub } }),
+    ] {
+        let (code, _, stderr) = run(&root, &["check", "--hook", "codex"], &input.to_string());
+        assert_eq!(code, 2, "{input}");
+        assert!(stderr.contains("nested.sas:1:16: error SAS010 "), "{input}: {stderr}");
+    }
+    // A directory outside the roots does not widen them.
+    fs::write(base.join("nested.sas"), BAD).unwrap();
+    let input = json!({ "cwd": base, "tool_input": { "command": patch } });
+    assert_eq!(run(&root, &["check", "--hook", "codex"], &input.to_string()), silent());
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn copilot_hook_checks_only_the_files_of_edit_tools() {
+    let (base, root) = fixtures("copilot-tools");
+    let arguments = ["check", "--hook", "copilot"];
+    let (bad, warning) = (root.join("bad.sas"), root.join("warning.sas"));
+    for name in ["view", "read_file", "grep"] {
+        let input = json!({ "toolName": name, "toolArgs": { "path": bad } }).to_string();
+        assert_eq!(run(&root, &arguments, &input), silent(), "{name}");
+    }
+    for input in [
+        json!({ "toolName": "multi_replace_string_in_file",
+                "toolArgs": { "replacements": [{ "filePath": bad }, { "filePath": warning }] } }),
+        json!({ "tool_name": "EditFiles", "tool_input": { "files": [bad, warning] } }),
+    ] {
+        let (code, stdout, _) = run(&root, &arguments, &input.to_string());
+        assert_eq!(code, 0);
+        assert!(stdout.contains("SAS010") && stdout.contains("SAS023"), "{input}: {stdout}");
+    }
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn hooks_write_nothing_but_findings_to_standard_error_when_the_settings_do_not_decode() {
+    let (base, root) = fixtures("settings");
+    let good = claude_input(&root, &root.join("good.sas"));
+    for agent in ["claude", "codex", "copilot", "antigravity"] {
+        let (code, _, stderr) = run_with(&root, &["check", "--hook", agent], &good, Some("{not json"));
+        assert_eq!((code, stderr.as_str()), (0, ""), "{agent}");
+    }
+    let input = claude_input(&root, &root.join("bad.sas"));
+    let (code, _, stderr) = run_with(&root, &["check", "--hook", "claude"], &input, Some("{not json"));
+    assert_eq!((code, stderr.lines().count()), (2, 1), "{stderr}");
+    // Without a hook the warning stays.
+    let (_, _, stderr) = run_with(&root, &["check", "good.sas"], "", Some("{not json"));
+    assert!(stderr.contains("SAS_LANGUAGE_SERVER_SETTINGS"), "{stderr}");
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn an_autocall_folder_outside_the_roots_gives_macros_only() {
+    let (base, root) = fixtures("autocall");
+    let autocall = base.join("autocall");
+    fs::create_dir_all(&autocall).unwrap();
+    fs::write(autocall.join("outmac.sas"), "%global outside_var;\n%macro outmac(p); %mend;\n").unwrap();
+    fs::write(root.join("call.sas"), "%outmac(q=1)\n%put &outside_var;\n").unwrap();
+    let settings = json!({ "autocall": [autocall] }).to_string();
+    let (_, stdout, _) = run_with(&root, &["check", "--include-info", "call.sas"], "", Some(&settings));
+    assert!(stdout.contains("SAS027") && stdout.contains("call.sas:2:7: info SAS006 "), "{stdout}");
+    assert!(!stdout.contains("SAS026"), "{stdout}");
     fs::remove_dir_all(base).unwrap();
 }

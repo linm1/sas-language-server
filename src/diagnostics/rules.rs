@@ -108,15 +108,18 @@ fn is_sas_macro(name: &str) -> bool {
     is_macro_keyword(name) || builtins::AUTOCALL_MACROS.contains(&name)
 }
 
-/// Returns true when the text up to the end of a `%END` holds at least as many `%DO` as `%END`. The tree can lose a
-/// `%DO` to a construct that it does not end, such as PROC CAS, and then has a `%END` of its own.
-// shortcut: comments and strings count too, so a commented out `%do` hides one orphan `%end`. Count tokens of the
-// tree when the grammar keeps every `%DO`.
-fn has_open_do(document: &Document, end: Node) -> bool {
+/// Returns true when the text up to the end of a `%END` holds at least as many `%DO` as `%END`, comments left out. The
+/// tree can lose a `%DO` to a construct that it does not end, such as PROC CAS, and then has a `%END` of its own.
+// shortcut: strings count too, so a `%do` in a string hides one orphan `%end`. Count tokens of the tree when the
+// grammar keeps every `%DO`.
+fn has_open_do(document: &Document, end: Node, comments: &[std::ops::Range<usize>]) -> bool {
     let text = document.text[..end.start_byte() + "%end".len()].to_ascii_lowercase();
     let count = |keyword: &str| {
         let follows = |at: usize| !text[at + keyword.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_');
-        text.match_indices(keyword).filter(|(at, _)| follows(*at)).count()
+        let commented = |at: usize| {
+            comments.get(comments.partition_point(|comment| comment.end <= at)).is_some_and(|found| found.start <= at)
+        };
+        text.match_indices(keyword).filter(|(at, _)| follows(*at) && !commented(*at)).count()
     };
     count("%do") >= count("%end")
 }
@@ -158,7 +161,8 @@ fn macro_call(workspace: &Workspace, document: &Document, call: &Call, found: &m
         }
         return;
     };
-    if definitions.next().is_some() || definition.parmbuff || is_macro_keyword(&call.name) {
+    // Equal definitions count as one, such as those of a file that is reachable under two spellings.
+    if definitions.any(|other| other != definition) || definition.parmbuff || is_macro_keyword(&call.name) {
         return;
     }
     for (name, display, range) in &call.keywords {
@@ -196,6 +200,8 @@ struct Ods {
     destination: String,
     opens: bool,
     closes: bool,
+    /// The `id=` of the destination.
+    id: Option<String>,
 }
 
 #[derive(Default)]
@@ -208,6 +214,8 @@ struct Scan {
     generators: Vec<(usize, String)>,
     /// The macros of the document whose body closes an ODS destination.
     closing_macros: HashSet<String>,
+    /// The bytes of the comments so far, in the order of the text.
+    comments: Vec<std::ops::Range<usize>>,
 }
 
 /// What surrounds a node.
@@ -251,12 +259,15 @@ fn visit(workspace: &Workspace, document: &Document, node: Node, context: Contex
             }
             inner.in_if |= node.kind() != "macro_do_statement";
         }
-        "macro_end_statement" if !context.in_error && !has_open_do(document, node) => scan.found.push(Finding::new(
-            "SAS011",
-            document.node_range(node),
-            "%END without an open %DO",
-            "Remove this %END or add the %DO that it closes.",
-        )),
+        "comment" => scan.comments.push(node.start_byte()..node.end_byte()),
+        "macro_end_statement" if !context.in_error && !has_open_do(document, node, &scan.comments) => {
+            scan.found.push(Finding::new(
+                "SAS011",
+                document.node_range(node),
+                "%END without an open %DO",
+                "Remove this %END or add the %DO that it closes.",
+            ));
+        }
         "ods_statement" => ods_statement(document, node, scan),
         "include_statement" => {
             scan.generators.push((node.start_byte(), String::new()));
@@ -474,14 +485,15 @@ fn symput_references(document: &Document, nodes: &[Node], found: &mut Vec<Findin
             start.starts_with("%local") || start.starts_with("%global")
         })
     };
-    let step_start = nodes.iter().map(|node| node.start_byte()).min().unwrap_or(0);
-    let step_start = document.range(step_start..step_start).start;
+    let Some(step) = nodes.first().map(|step| document.node_range(*step)) else { return };
     let defined_before = |name: &str| {
         document.symbols.occurrences.iter().any(|occurrence| {
             occurrence.kind == SymbolKind::MacroVariable
                 && occurrence.definition
                 && occurrence.name == name
-                && occurrence.range.start < step_start
+                && occurrence.range.start < step.start
+                // A local of another macro, such as its parameter, does not exist at the step.
+                && occurrence.scope.is_none_or(|scope| scope.start <= step.start && step.end <= scope.end)
                 && !declares(&occurrence.detail)
         })
     };
@@ -669,8 +681,17 @@ fn ods_statement(document: &Document, node: Node, scan: &mut Scan) {
     let Some(first) = arguments.next() else { return };
     let mut destination = lower(document, first);
     let (mut opens, mut closes) = (false, false);
+    let mut id = None;
     for argument in arguments {
         match argument.kind() {
+            "group" => {
+                let mut options = argument.walk();
+                id = argument
+                    .named_children(&mut options)
+                    .find(|option| option.child_by_field_name("name").is_some_and(|name| lower(document, name) == "id"))
+                    .and_then(|option| option.child_by_field_name("value"))
+                    .map(|value| lower(document, value));
+            }
             "identifier" => closes |= document.node_text(argument).eq_ignore_ascii_case("close"),
             "option" => {
                 opens |= argument
@@ -700,7 +721,7 @@ fn ods_statement(document: &Document, node: Node, scan: &mut Scan) {
     if opens || closes {
         let start = node.start_byte();
         let range = document.range(start..start + "ods".len());
-        scan.ods.push(Ods { start, range, destination, opens, closes });
+        scan.ods.push(Ods { start, range, destination, opens, closes, id });
     }
 }
 
@@ -710,7 +731,9 @@ fn open_destinations(document: &Document, scan: &mut Scan) {
         let closed = scan.ods.iter().any(|other| {
             other.closes
                 && other.start > open.start
-                && (other.destination == open.destination || other.destination == "_all_")
+                && (other.destination == "_all_"
+                    || other.destination == open.destination
+                        && (other.id == open.id || other.id.as_ref().is_some_and(|id| id.contains(['&', '%']))))
         });
         // An %INCLUDE, or a macro that the document does not show to leave the destination open, can close it.
         let generated = scan.generators.iter().any(|(start, name)| {
@@ -718,11 +741,12 @@ fn open_destinations(document: &Document, scan: &mut Scan) {
         });
         if !closed && !generated {
             let destination = &open.destination;
+            let id = open.id.as_ref().map(|id| format!(" (id={id})")).unwrap_or_default();
             scan.found.push(Finding::new(
                 "SAS023",
                 open.range,
                 format!("The ODS {} destination is not closed", destination.to_ascii_uppercase()),
-                format!("Add `ods {destination} close;` after the output."),
+                format!("Add `ods {destination}{id} close;` after the output."),
             ));
         }
     }
@@ -763,8 +787,9 @@ fn included<'a>(
 /// Returns true when an included file is missing, which means that it can be looked for inside the roots and is in
 /// none of those places.
 pub fn missing(roots: &Roots, candidates: &[PathBuf]) -> bool {
-    // A file that does not exist is told apart first, which costs less than the check of the roots.
-    !candidates.iter().any(|candidate| candidate.exists() && roots.contains(candidate))
+    // The roots are checked first, so that nothing outside them is asked whether it exists. Both searches stop at the
+    // first match, because the check of a path that does not exist costs the most.
+    !candidates.iter().any(|candidate| roots.real(candidate).is_some_and(|real| real.exists()))
         && candidates.iter().any(|candidate| roots.contains(candidate))
 }
 
@@ -805,12 +830,27 @@ fn include(workspace: &Workspace, document: &Document, statement: Node, found: &
     }
 }
 
+/// The words that a SAS statement or step starts with.
+const STATEMENT_STARTS: [&str; 19] = [
+    "data", "proc", "run", "quit", "set", "merge", "filename", "libname", "%let", "%put", "%include", "%macro", "call",
+    "put", "if", "ods", "options", "title", "footnote",
+];
+
+/// Returns true for the text of a single-quoted string that looks like SAS code that a PUT or CALL EXECUTE writes,
+/// whose references resolve when the written code runs: a double-quoted part with a `&`, or statements.
+fn is_generated_code(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('"').collect();
+    let quoted_reference =
+        parts.iter().enumerate().any(|(index, part)| index % 2 == 1 && index + 1 < parts.len() && part.contains('&'));
+    let is_word = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '_' | '%');
+    let first: String = text.trim_start().chars().take_while(is_word).collect();
+    quoted_reference || text.contains(';') && STATEMENT_STARTS.contains(&first.to_ascii_lowercase().as_str())
+}
+
 /// Records each `&name` of a single-quoted string.
 fn quoted_references(document: &Document, node: Node, found: &mut Vec<Quoted>) {
     let text = document.node_text(node);
-    // A string that holds a `;` or a double-quoted part is SAS code that a PUT or CALL EXECUTE writes, and its
-    // references resolve when the written code runs.
-    if !text.starts_with('\'') || text.contains(';') || text[1..].contains('"') {
+    if !text.starts_with('\'') || is_generated_code(&text[1..]) {
         return;
     }
     let bytes = text.as_bytes();

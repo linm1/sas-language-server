@@ -196,6 +196,38 @@ fn sas020_reference_in_the_step_of_its_symput() {
 }
 
 #[test]
+fn sas020_a_parameter_of_another_macro_is_not_an_earlier_value() {
+    let text = "%macro m(n); %put &n; %mend;\ndata _null_; call symputx('n', 5); x = &n; run;\n";
+    assert_eq!(count(text, "SAS020"), 1);
+}
+
+#[test]
+fn sas011_a_do_in_a_comment_does_not_open_a_block() {
+    for comment in ["%* %do;", "* %do;", "/* %do */"] {
+        assert_eq!(count(&format!("%macro m;\n{comment}\n%end;\n%mend m;\n"), "SAS011"), 1, "{comment}");
+    }
+}
+
+#[test]
+fn sas023_destinations_are_told_apart_by_id() {
+    let open = "ods pdf (id=a) file='a.pdf';\nods pdf (id=b) file='b.pdf';\nods pdf (id=a) close;\n";
+    assert_eq!(at(open, "SAS023"), [(2, 1)]);
+    assert_eq!(count("ods pdf(id=a) file='a.pdf';\nods pdf close;\n", "SAS023"), 1);
+    assert_eq!(count("ods pdf file='a.pdf';\nods pdf(id=a) close;\n", "SAS023"), 1);
+    none(
+        &["ods pdf(id=a) file='a.pdf';\nods pdf(ID=A) close;\n", "ods pdf(id=a) file='a.pdf';\nods _all_ close;\n"],
+        "SAS023",
+    );
+}
+
+#[test]
+fn sas025_text_with_a_semicolon_is_not_taken_for_code() {
+    assert_eq!(at("%let study = 1;\nfootnote 'Study &study; final analysis';\n", "SAS025"), [(2, 17)]);
+    assert_eq!(count("%let set = 1;\ntitle 'settings &set; 5\" wide';\n", "SAS025"), 1);
+    none(&["%let t = 1;\ndata _null_; put '%let a = &t;'; put ' data x; set &t; run;'; run;\n"], "SAS025");
+}
+
+#[test]
 fn sas021_first_and_last_without_the_by_variable() {
     assert_eq!(at("data b; set a; by usubjid;\n  if first.paramcd then n = 0;\nrun;\n", "SAS021"), [(2, 6)]);
     assert_eq!(count("data b; set a; if LAST.usubjid; run;\n", "SAS021"), 1);
@@ -336,8 +368,10 @@ fn sas027_unknown_keyword_argument() {
     assert_eq!(call("%tbl(a, order=1)\n"), 1);
     assert_eq!(call("%tbl(ds=a, WHERE=x=1, N=)\n"), 0);
     assert_eq!(call("%tbl(a, x<=1)\n"), 0);
-    let twice = [definition, definition];
-    assert!(found_in(&twice, "%tbl(order=1)\n", "SAS027").is_empty());
+    let other = "%macro tbl(ds, order=); %mend;\n";
+    assert!(found_in(&[definition, other], "%tbl(wher=1)\n", "SAS027").is_empty());
+    // One definition that is reachable twice, such as a file under two spellings, is one definition.
+    assert_eq!(found_in(&[definition, definition], "%tbl(order=1)\n", "SAS027").len(), 1);
     assert!(found_in(&["%macro p(a) / parmbuff; %mend;\n"], "%p(order=1)\n", "SAS027").is_empty());
     assert!(found_in(&["%macro p / PARMBUFF; %mend;\n"], "%p(order=1)\n", "SAS027").is_empty());
     assert!(found_in(&[], "%elsewhere(order=1)\n", "SAS027").is_empty());
