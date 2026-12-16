@@ -71,7 +71,7 @@ fn sas028_compares_letters_outside_quotes_without_case() {
 #[test]
 fn sas028_ignores_comments_and_runs_of_white_space() {
     let comment = "data a;\n  if t then x = /* one */ 1; else x = 1;\nrun;\n";
-    assert_eq!(ranges(comment, "SAS028", Encoding::Utf16), [(1, 29, 33)]);
+    assert_eq!(ranges(comment, "SAS028", Encoding::Utf16), [(1, 27, 31)]);
     let spaces = "data a;\n  if t then x  =   1; else x = 1;\nrun;\n";
     assert_eq!(ranges(spaces, "SAS028", Encoding::Utf16), [(1, 22, 26)]);
     let lines = "data a;\n  if t then\n    x = 1;\n  else\n    x = 1;\nrun;\n";
@@ -98,6 +98,26 @@ fn sas028_needs_the_same_statement_or_the_same_do_group() {
     );
     let statements = "data a;\n  if t then output; else output;\nrun;\n";
     assert_eq!(ranges(statements, "SAS028", Encoding::Utf16), [(1, 20, 24)]);
+}
+
+#[test]
+fn sas028_white_space_outside_strings_only_separates_tokens() {
+    let text = "data a;\n  if t then x=1; else x = 1;\nrun;\n";
+    assert_eq!(ranges(text, "SAS028", Encoding::Utf16), [(1, 17, 21)]);
+    let calls = "data a;\n  if t then y=put( x ,3.); else y = put(x, 3.);\nrun;\n";
+    assert_eq!(ranges(calls, "SAS028", Encoding::Utf16), [(1, 27, 31)]);
+    // White space inside a string is part of the value.
+    none(&["data a;\n  if t then y = \"a b\"; else y = \"a  b\";\nrun;\n"], "SAS028");
+}
+
+#[test]
+fn sas028_checks_each_nested_if_statement_on_its_own() {
+    // The ELSE belongs to the inner IF, whose actions are the same.
+    let inner = "data a;\n  if a then if b then x=1; else x=1;\nrun;\n";
+    assert_eq!(ranges(inner, "SAS028", Encoding::Utf16), [(1, 27, 31)]);
+    // The inner `if b` statement has the same actions, the outer statement does not.
+    let chain = "data a;\n  if a then x=1; else if b then x=2; else x=2;\nrun;\n";
+    assert_eq!(ranges(chain, "SAS028", Encoding::Utf16), [(1, 37, 41)]);
 }
 
 #[test]

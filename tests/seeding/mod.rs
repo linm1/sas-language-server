@@ -40,7 +40,7 @@ pub const CATALOGUE: &[(&str, bool, &[&str])] = &[
     ("misspelled_function", true, &[]),
     ("identical_branches", true, &["SAS028"]),
     ("first_assignment_truncation", true, &["SAS029"]),
-    ("lookalike_character", true, &["SAS030"]),
+    ("lookalike_character", true, &["SAS030", "SAS001", "SAS002"]),
     ("misspelled_variable", false, &[]),
     ("missing_input_dataset", false, &[]),
     ("type_mismatch", false, &[]),
@@ -309,7 +309,6 @@ impl<'a> Seeder<'a> {
 
     fn data_step(&mut self, number: usize, statements: &[&Statement]) {
         let source = self.source;
-        let step = Some(number);
         let mut uses = Vec::new();
         for statement in statements {
             let code = source.code_of(statement);
@@ -323,17 +322,18 @@ impl<'a> Seeder<'a> {
             }
         }
         for &at in &uses {
-            let anchor = self.skippable("first_last_not_in_by", at, step);
+            let anchor = self.skippable_by("first_last_not_in_by", at, number);
             self.add("first_last_not_in_by", vec![insert(at, "zz_")], vec![anchor]);
         }
         let merge = statements.iter().find(|s| source.first_word(s) == "merge");
         let by = statements.iter().find(|s| source.first_word(s) == "by");
         if let Some(by) = by {
-            let firsts: Vec<Anchor> = uses.iter().map(|&at| self.skippable("first_last_not_in_by", at, step)).collect();
+            let firsts: Vec<Anchor> =
+                uses.iter().map(|&at| self.skippable_by("first_last_not_in_by", at, number)).collect();
             let edits = vec![blank_statement(source, by)];
             if let Some(merge) = merge {
                 let mut anchors = vec![self.skippable_by("merge_without_by", merge.start, number)];
-                anchors.extend(uses.iter().map(|&at| self.skippable_by("first_last_not_in_by", at, number)));
+                anchors.extend(firsts);
                 self.add("merge_without_by", edits, anchors);
             } else if !firsts.is_empty() {
                 self.add("first_last_not_in_by", edits, firsts);
@@ -389,7 +389,7 @@ impl<'a> Seeder<'a> {
             return;
         }
         // The assignments of a quoted constant without suffix, by variable: the offset of the quote and the length.
-        // The length is `None` when the constant holds macro text, which resolves to text of unknown length.
+        // The length is `None` when a double-quoted constant holds `&` or `%`, which resolve to text of unknown length.
         let mut constants: BTreeMap<&str, Vec<(usize, Option<usize>)>> = BTreeMap::new();
         for statement in &statements[1..] {
             for &(open, close) in source.strings.iter().filter(|s| s.0 > statement.start && s.0 < statement.semicolon) {
@@ -401,7 +401,7 @@ impl<'a> Seeder<'a> {
                 if name == 0 || !assigned || !source.code[close + 1..statement.semicolon].trim().is_empty() {
                     continue;
                 }
-                let macro_text = source.text[open..close].contains(['&', '%']);
+                let macro_text = source.text[open..open + 1] == *"\"" && source.text[open..close].contains(['&', '%']);
                 let quote = &source.text[open..open + 1];
                 let length = source.text[open + 1..close].replace(&quote.repeat(2), quote).chars().count();
                 let length = (!macro_text).then_some(length);
