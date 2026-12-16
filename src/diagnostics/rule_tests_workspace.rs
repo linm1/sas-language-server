@@ -385,3 +385,65 @@ fn sas029_resolves_a_one_level_name_to_the_work_library() {
     let with = "data base;\n  usubjid = \"01\";\n  agegr1 = \"18-64\";\nrun;\n";
     none_in(&[with], &[text], "SAS029");
 }
+
+#[test]
+fn sas022_keeps_the_skip_for_a_body_with_an_iterative_do_by() {
+    let definition = m_dt_with("%do i=1 %to 3 %by 1; %end;");
+    none_in(&[&definition], &[MERGE], "SAS022");
+}
+
+#[test]
+fn sas022_keeps_the_skip_for_a_qualifying_call_in_a_step_with_a_syntax_error() {
+    none_in(&[M_DT], &["data x;\n  merge a b;\n  %m_dt(dtc=aestdtc, dt=astdt);\n  y = (1 + 2;\nrun;\n"], "SAS022");
+}
+
+#[test]
+fn sas010_keeps_the_skip_for_a_qualifying_call() {
+    none_in(&[M_DT], &["proc sort data=a;\n  %m_dt(dtc=aestdtc, dt=astdt);\nrun;\n"], "SAS010");
+}
+
+#[test]
+fn sas021_reports_first_dot_when_the_defining_file_is_open() {
+    let document = parse("file:///a.sas", FIRST);
+    let found: Vec<Finding> =
+        findings(&workspace(&[M_DT], true), &document).into_iter().filter(|f| f.rule == "SAS021").collect();
+    assert_eq!(spans(&found), [(4, 6, 4, 19)]);
+    assert_eq!(found[0].message, "first.usubjid is used but the step has no BY statement");
+}
+
+#[test]
+fn sas029_leaves_out_a_double_quoted_constant_with_a_macro_trigger() {
+    none_in(
+        &[],
+        &["data a;\n  x = \"A\";\n  x = \"&x\";\nrun;\n", "data a;\n  x = \"A\";\n  x = \"%x\";\nrun;\n"],
+        "SAS029",
+    );
+    let found = found_in(&[], "data a;\n  x = 'A';\n  x = 'R&D';\nrun;\n", "SAS029");
+    assert_eq!(spans(&found), [(3, 7, 3, 12)]);
+    assert_eq!(found[0].message, "The length of `x` is 1 from its first assignment, so \"R&D\" is truncated to \"R\"");
+}
+
+#[test]
+fn sas029_has_no_finding_when_merge_or_update_reads_an_unknown_data_set_first() {
+    none_in(
+        &[],
+        &[
+            "data a;\n  merge dm ex;\n  x = \"ab\";\n  x = \"abc\";\nrun;\n",
+            "data a;\n  update dm trans;\n  x = \"ab\";\n  x = \"abc\";\nrun;\n",
+        ],
+        "SAS029",
+    );
+}
+
+#[test]
+fn sas029_has_no_finding_when_one_of_two_data_sets_read_first_is_unknown() {
+    let base = "data work.base;\n  usubjid = \"01\";\nrun;\n";
+    none_in(&[base], &["data a;\n  set work.base dm;\n  x = \"ab\";\n  x = \"abc\";\nrun;\n"], "SAS029");
+}
+
+#[test]
+fn sas029_compares_data_set_names_without_letter_case() {
+    let base = "data WORK.Base;\n  usubjid = \"01\";\n  age = 70;\nrun;\n";
+    let text = "data adsl;\n  set work.BASE;\n  if age < 65 then agegr1 = \"<65\";\n  else agegr1 = \">=65\";\nrun;\n";
+    assert_eq!(spans(&found_in(&[base], text, "SAS029")), [(4, 17, 4, 23)]);
+}
