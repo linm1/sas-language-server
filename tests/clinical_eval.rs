@@ -293,7 +293,7 @@ const KNOWN_GRAMMAR_GAPS: [(&str, &str); 6] = [
 #[test]
 fn clinical_eval() {
     let sources = corpus();
-    let seeds = seeds(&sources);
+    let mut seeds = seeds(&sources);
     println!("{}", counts(&seeds));
 
     let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("clinical-eval");
@@ -304,6 +304,15 @@ fn clinical_eval() {
     let report = check(&clean_root, "warning", &names)
         .unwrap_or_else(|error| panic!("`check` is not implemented or does not follow the contract: {error}"));
     let clean = findings(&report);
+    // The contract drops SAS006 in a file with a syntax error, so a misspelled macro variable there is a gap.
+    for seed in seeds.iter_mut().filter(|seed| seed.class == "undefined_macro_var") {
+        let syntax = clean.get(&seed.file).is_some_and(|found| {
+            found.iter().any(|f| matches!(f.rule.as_str(), "SAS001" | "SAS002" | "SAS003" | "SAS008"))
+        });
+        if syntax {
+            seed.anchors.iter_mut().for_each(|anchor| anchor.rules.clear());
+        }
+    }
     // The baseline has exactly one entry for each program, so that none can drop out of the gate on clean files.
     assert_eq!(report["files"].as_array().map(Vec::len), Some(names.len()), "one entry per clean program");
     assert!(names.iter().all(|name| clean.contains_key(name)), "a clean program is missing from the report");

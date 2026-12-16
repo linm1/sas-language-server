@@ -48,6 +48,8 @@ programs, one defect each, marked `/*@class*/` on the defect line.
   `data_do_without_end`). For `merge_without_by` and `first_last_not_in_by` a step is not a gap when its only macro code is calls of corpus macros
   whose bodies hold no word `by`, no `%include` and no call of a macro other than those of SAS, and whose arguments
   hold no `&`, `%` or word `by`, because the contract does not let SAS021 and SAS022 skip such a step.
+  An `undefined_macro_var` seed is a gap when its clean file has a SAS001, SAS002, SAS003 or SAS008 finding (the files
+  of `KNOWN_GRAMMAR_GAPS`), because the contract does not report SAS006 in such a file.
 - Mutants of files that define macros replace the file and are checked alone, so the workspace keeps one definition of
   each macro. Other mutants are siblings of their original in a copy of the study.
 - The static classes are scored in two groups. The syntax classes (`missing_semicolon`, `unbalanced_paren`,

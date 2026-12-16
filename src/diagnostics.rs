@@ -5,6 +5,8 @@ mod recovery;
 #[cfg(test)]
 mod rule_tests;
 #[cfg(test)]
+mod rule_tests_decision26;
+#[cfg(test)]
 mod rule_tests_text;
 #[cfg(test)]
 mod rule_tests_wave1b;
