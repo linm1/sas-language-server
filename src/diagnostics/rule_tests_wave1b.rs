@@ -236,3 +236,13 @@ fn a_double_quoted_parameter_followed_by_white_space_and_a_comma_defines_only_th
     let definition = "%macro s(v=);\n  data _null_;\n    call symputx(\"&v\" , 1);\n  run;\n%mend s;\n";
     assert_eq!(undefined(&[definition, "%s(v=foo);\n"], "%put &foo &foo2;\n"), ["foo2"]);
 }
+
+#[test]
+fn local_blocks_a_parameter_only_when_it_names_the_parameter_alone() {
+    for local in ["%local i &mv._tmp;", "%local &mv&i;", "%local &mv._tmp i;"] {
+        let file = format!("%macro h(mv=);\n  {local}\n  %global &mv;\n  %let &mv = 1;\n%mend h;\n%h(mv=hh);\n");
+        assert_eq!(undefined(&[&file], "%put &hh;\n"), Vec::<String>::new(), "{local}");
+    }
+    let blocking = "%macro h(mv=);\n  %local &mv;\n  %let &mv = 1;\n%mend h;\n%h(mv=hh);\n";
+    assert_eq!(undefined(&[blocking], "%put &hh;\n"), ["hh"]);
+}
