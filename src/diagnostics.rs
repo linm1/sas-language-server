@@ -4,6 +4,10 @@
 mod recovery;
 #[cfg(test)]
 mod rule_tests;
+#[cfg(test)]
+mod rule_tests_text;
+#[cfg(test)]
+mod rule_tests_workspace;
 mod rules;
 
 use std::collections::{HashMap, HashSet};
