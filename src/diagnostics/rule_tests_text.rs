@@ -161,6 +161,35 @@ fn sas028_no_finding_when_an_action_holds_macro_code() {
 }
 
 #[test]
+fn sas028_text_in_strings_that_the_macro_processor_does_not_resolve_is_not_macro_code() {
+    let percent = "data a;\n  if t then x = \"50%\"; else x = \"50%\";\nrun;\n";
+    assert_eq!(ranges(percent, "SAS028", Encoding::Utf16), [(1, 23, 27)]);
+    let ampersand = "data a;\n  if t then y = 'R&D'; else y = 'R&D';\nrun;\n";
+    assert_eq!(ranges(ampersand, "SAS028", Encoding::Utf16), [(1, 23, 27)]);
+    let reference = "data a;\n  if t then y = '&v'; else y = '&v';\nrun;\n";
+    assert_eq!(ranges(reference, "SAS028", Encoding::Utf16), [(1, 22, 26)]);
+    let call = "data a;\n  if t then y = 'a%b'; else y = 'a%b';\nrun;\n";
+    assert_eq!(ranges(call, "SAS028", Encoding::Utf16), [(1, 23, 27)]);
+    none(
+        &[
+            "data a;\n  if t then y = \"&v\"; else y = \"&v\";\nrun;\n",
+            "data a;\n  if t then y = \"a%b\"; else y = \"a%b\";\nrun;\n",
+            "data a;\n  if t then y = \"%m(1)\"; else y = \"%m(1)\";\nrun;\n",
+            "data a;\n  if t then y = &v; else y = &v;\nrun;\n",
+            "%macro m;\ndata a;\n  if t then %put x; else %put x;\nrun;\n%mend m;\n",
+        ],
+        "SAS028",
+    );
+}
+
+#[test]
+fn sas028_applies_to_an_if_statement_in_a_proc_report_compute_block() {
+    let text = "proc report data=a;\n  column x y;\n  compute y;\n    if x then call define(_row_, \"style\", \"style=[color=red]\"); else call define(_row_, \"style\", \"style=[color=red]\");\n  endcomp;\nrun;\n";
+    // Line 4, column 65.
+    assert_eq!(ranges(text, "SAS028", Encoding::Utf16), [(3, 64, 68)]);
+}
+
+#[test]
 fn sas028_no_finding_for_macro_if_where_or_sql_case() {
     none(
         &[
@@ -325,4 +354,12 @@ fn sas030_ignores_other_characters_outside_ascii() {
         ],
         "SAS030",
     );
+}
+
+#[test]
+fn sas030_nothing_in_data_lines() {
+    let text = "data a;\n  x = \u{201C}A\u{201D};\n  input name $ 1-10;\n  datalines;\nDon\u{2019}t \u{201C}X\u{201D}\nA\u{200B}B \u{2013} C\n;\nrun;\ndata b;\n  input n $;\n  cards;\n\u{2013} \u{00A0}\n;\nrun;\ndata c;\n  input n $;\n  datalines4;\n\u{2014} ; \u{201C}a\u{201D}\n;;;;\nrun;\ndata d;\n  input n $;\n  cards4;\n\u{2212}\u{202E}\n;;;;\nrun;\ndata e;\n  z = 5 \u{2013} 2;\nrun;\n";
+    // Line 2 columns 7 and 9, and line 28 column 9. The data lines give nothing.
+    assert_eq!(ranges(text, "SAS030", Encoding::Utf16), [(1, 6, 7), (1, 8, 9), (27, 8, 9)]);
+    assert_eq!(ranges(text, "SAS030", Encoding::Utf8), [(1, 6, 9), (1, 10, 13), (27, 8, 11)]);
 }
