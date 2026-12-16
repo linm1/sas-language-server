@@ -219,3 +219,20 @@ fn the_macros_of_the_clean_study_define_their_variables() {
     let text = "%m_trtmeta();\n%m_nobs(data=adam.adlb, mvar=nlbrec);\n%put &bign1 &bign3 &nlbrec &nrec;\n";
     assert_eq!(spans(&[m_util], text), [(3, 29, 3, 33)]);
 }
+
+#[test]
+fn a_double_quoted_parameter_joined_with_more_text_defines_every_name_with_the_prefix() {
+    for argument in ["\"&pre\" || strip(put(i, best.))", "\"&pre\"||put(i,1.)"] {
+        let definition = format!(
+            "%macro m_cat(pre=x);\n  data _null_;\n    do i = 1 to 3;\n      call symputx({argument}, i, \"G\");\n    end;\n  run;\n%mend m_cat;\n"
+        );
+        let call = "%m_cat(pre=arm);\n";
+        assert_eq!(undefined(&[&definition, call], "%put &arm1 &ARM23 &ar1;\n"), ["ar1"], "{argument}");
+    }
+}
+
+#[test]
+fn a_double_quoted_parameter_followed_by_white_space_and_a_comma_defines_only_the_argument() {
+    let definition = "%macro s(v=);\n  data _null_;\n    call symputx(\"&v\" , 1);\n  run;\n%mend s;\n";
+    assert_eq!(undefined(&[definition, "%s(v=foo);\n"], "%put &foo &foo2;\n"), ["foo2"]);
+}
