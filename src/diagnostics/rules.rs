@@ -13,7 +13,7 @@ use tree_sitter::Node;
 
 use super::{Finding, defined_outside_programs};
 use crate::analysis::tables::dataset_key;
-use crate::analysis::{FileSymbols, SymbolKind, has_word};
+use crate::analysis::{FileSymbols, MacroSignature, SymbolKind, has_word};
 use crate::builtins::{self, is_macro_keyword, is_sas_macro};
 use crate::document::Document;
 use crate::language::Dialect;
@@ -30,30 +30,29 @@ pub struct Questions {
     pub macros: HashSet<String>,
     /// Lower-case two-level names of data sets.
     pub tables: HashSet<String>,
+    /// Lower-case names of macros whose calls can define macro variables.
+    pub calls: HashSet<String>,
 }
 
 impl Questions {
     pub fn is_empty(&self) -> bool {
-        self.variables.is_empty() && self.macros.is_empty() && self.tables.is_empty()
+        self.variables.is_empty() && self.macros.is_empty() && self.tables.is_empty() && self.calls.is_empty()
     }
 
     pub fn extend(&mut self, other: Questions) {
         self.variables.extend(other.variables);
         self.macros.extend(other.macros);
         self.tables.extend(other.tables);
+        self.calls.extend(other.calls);
     }
 }
 
-/// Returns the names that the workspace has to know about to check a document. Without `include_info` the names that
-/// only information findings need are left out.
-pub fn questions(settings: &Settings, document: &Document, include_info: bool) -> Questions {
+/// Returns the names that the workspace has to know about to check a document.
+pub fn questions(settings: &Settings, document: &Document) -> Questions {
     let mut questions = Questions::default();
-    if document.dialect != Dialect::Sas && !include_info {
-        return questions;
-    }
     let symbols = &document.symbols;
     let workspace = Workspace { settings: settings.clone(), ..Workspace::default() };
-    if include_info && settings.diagnostics.undefined_macro_variables && !symbols.dynamic_macro_variables {
+    if settings.diagnostics.undefined_macro_variables && !symbols.dynamic_macro_variables {
         for occurrence in &symbols.occurrences {
             let name = occurrence.name.as_str();
             if occurrence.kind == SymbolKind::MacroVariable
@@ -63,6 +62,11 @@ pub fn questions(settings: &Settings, document: &Document, include_info: bool) -
             {
                 questions.variables.insert(name.to_string());
             }
+        }
+        // Calls in other files of the macros of the document can define the variables.
+        if !questions.variables.is_empty() {
+            let creators = symbols.macros.iter().filter(|signature| !signature.creates.is_empty());
+            questions.calls.extend(creators.map(|signature| signature.name.clone()));
         }
     }
     if document.dialect != Dialect::Sas {
@@ -75,7 +79,7 @@ pub fn questions(settings: &Settings, document: &Document, include_info: bool) -
         }
     }
     for call in &scan.calls {
-        let asked_for_existence = include_info && !is_sas_macro(&call.name) && !defines_macro(symbols, &call.name);
+        let asked_for_existence = !is_sas_macro(&call.name) && !defines_macro(symbols, &call.name);
         // SAS027 needs every definition of the macro, so a definition in the document does not answer it.
         let asked_for_parameters = !call.keywords.is_empty() && !is_macro_keyword(&call.name);
         if asked_for_existence || asked_for_parameters {
@@ -105,6 +109,50 @@ fn needs_no_definition(workspace: &Workspace, name: &str) -> bool {
 pub(super) fn files<'a>(workspace: &'a Workspace, document: &'a Document) -> impl Iterator<Item = &'a FileSymbols> {
     std::iter::once(&document.symbols)
         .chain(workspace.files().filter(|(uri, _)| **uri != document.uri).map(|(_, file)| file))
+}
+
+/// Returns the lower-case names of the macro variables that the macro calls of the workspace create through the
+/// parameters of the macros, and the lower-case prefixes of the names that they create.
+///
+/// The value of a parameter, or its default value when the call does not give it, defines the variable that it names
+/// when it is one SAS name. It defines every name that starts with its leading SAS name when the macro adds text to the
+/// value or when the name is followed by `&` or `%`. A value that starts with `&` or `%` defines nothing.
+pub(super) fn created_variables(workspace: &Workspace, document: &Document) -> (HashSet<String>, Vec<String>) {
+    let mut exact = HashSet::new();
+    let mut prefixes = Vec::new();
+    let creators: Vec<&MacroSignature> = files(workspace, document)
+        .flat_map(|file| file.macros.iter())
+        .filter(|signature| !signature.creates.is_empty())
+        .collect();
+    if creators.is_empty() {
+        return (exact, prefixes);
+    }
+    let is_name = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    for call in files(workspace, document).flat_map(|file| file.calls.iter()) {
+        for signature in creators.iter().filter(|signature| signature.name == call.name) {
+            for created in &signature.creates {
+                let position = signature.parameters.iter().position(|parameter| *parameter == created.parameter);
+                let value = call
+                    .keywords
+                    .iter()
+                    .find(|(keyword, _)| *keyword == created.parameter)
+                    .map(|(_, value)| value)
+                    .or_else(|| position.and_then(|position| call.positional.get(position)))
+                    .or(created.default.as_ref());
+                let Some(value) = value.map(|value| value.to_ascii_lowercase()) else { continue };
+                let (name, rest) = value.split_at(value.bytes().take_while(|byte| is_name(*byte)).count());
+                if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+                    continue;
+                }
+                if created.exact && rest.is_empty() {
+                    exact.insert(name.to_string());
+                } else if !created.exact || rest.starts_with(['&', '%']) {
+                    prefixes.push(name.to_string());
+                }
+            }
+        }
+    }
+    (exact, prefixes)
 }
 
 fn defines_macro(file: &FileSymbols, name: &str) -> bool {

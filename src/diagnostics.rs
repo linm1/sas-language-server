@@ -58,7 +58,6 @@ impl Finding {
     pub fn severity(&self) -> DiagnosticSeverity {
         match self.rule {
             "SAS001" | "SAS002" | "SAS003" | "SAS008" | "SAS010" | "SAS011" | "SAS012" => DiagnosticSeverity::ERROR,
-            "SAS006" | "SAS026" => DiagnosticSeverity::INFORMATION,
             "SAS007" => DiagnosticSeverity::HINT,
             _ => DiagnosticSeverity::WARNING,
         }
@@ -117,10 +116,8 @@ pub fn findings(workspace: &Workspace, document: &Document) -> Vec<Finding> {
     found
 }
 
-/// Appends a diagnostic at the first reference of each macro variable name that no file of the workspace defines.
-///
-/// The severity is information because SAS Studio custom steps, autoexec files and the SAS session define macro
-/// variables that the workspace does not contain.
+/// Appends a warning at the first reference of each macro variable name that no file of the workspace defines. A call
+/// of a workspace macro defines the variables that the macro creates from the values of its parameters.
 ///
 /// A file that computes macro variable names, as in `call symputx(cats('v', i), x)`, gets no such warnings, because
 /// its references can name variables that only exist when the program runs. Automatic macro variables, names that
@@ -130,6 +127,7 @@ fn undefined_macro_variables(workspace: &Workspace, document: &Document, found: 
         return;
     }
     let mut seen = std::collections::HashSet::new();
+    let mut created = None;
     for occurrence in &document.symbols.occurrences {
         if occurrence.kind != SymbolKind::MacroVariable || occurrence.definition {
             continue;
@@ -138,7 +136,11 @@ fn undefined_macro_variables(workspace: &Workspace, document: &Document, found: 
         if !seen.insert(name) || defined_outside_programs(workspace, name) {
             continue;
         }
-        if !rules::files(workspace, document).any(|file| file.defined_variables.contains(name)) {
+        if rules::files(workspace, document).any(|file| file.defined_variables.contains(name)) {
+            continue;
+        }
+        let (exact, prefixes) = created.get_or_insert_with(|| rules::created_variables(workspace, document));
+        if !exact.contains(name) && !prefixes.iter().any(|prefix| name.starts_with(prefix.as_str())) {
             found.push(Finding::new(
                 "SAS006",
                 occurrence.range,

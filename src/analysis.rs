@@ -92,6 +92,8 @@ pub struct FileSymbols {
     pub defined_variables: HashSet<String>,
     /// The parameters of each macro definition of the file.
     pub macros: Vec<MacroSignature>,
+    /// The macro calls of the file with their arguments.
+    pub calls: Vec<MacroCall>,
     /// The indexes in `occurrences` of each kind and name.
     names: HashMap<(SymbolKind, String), Vec<usize>>,
 }
@@ -115,6 +117,7 @@ impl FileSymbols {
             implied_macro_variables: Vec::new(),
             defined_variables,
             macros: Vec::new(),
+            calls: Vec::new(),
             names,
         }
     }
@@ -156,6 +159,29 @@ pub struct MacroSignature {
     /// True when the body, outside comments and quoted strings, holds the word `by`, a `%INCLUDE` or a call of a macro
     /// that SAS does not supply, so that a call can write a BY statement.
     pub can_write_by: bool,
+    /// The parameters whose values name macro variables that the macro creates.
+    pub creates: Vec<Created>,
+}
+
+/// A parameter of a macro definition whose value names the macro variables that the macro creates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Created {
+    /// The lower-case name of the parameter.
+    pub parameter: String,
+    /// True when the macro creates the variable that the value names. False when it creates variables whose names start
+    /// with the value, as with `%let &p.n = 1;`.
+    pub exact: bool,
+    /// The default value of the parameter as written.
+    pub default: Option<String>,
+}
+
+/// A macro call with its lower-case name and its arguments as written.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MacroCall {
+    pub name: String,
+    pub positional: Vec<String>,
+    /// The lower-case keyword and the value of each keyword argument.
+    pub keywords: Vec<(String, String)>,
 }
 
 /// The names that are local to an enclosing macro definition.
@@ -173,6 +199,7 @@ struct Extractor<'document> {
     dynamic_macro_variables: bool,
     implied: Vec<String>,
     signatures: Vec<MacroSignature>,
+    calls: Vec<MacroCall>,
 }
 
 /// Extracts the occurrences and data set shapes of a document and of the DS2 and CASL programs in it.
@@ -190,6 +217,7 @@ pub fn extract(document: &Document) -> FileSymbols {
         dynamic_macro_variables: false,
         implied: Vec::new(),
         signatures: Vec::new(),
+        calls: Vec::new(),
     };
     extractor.visit(document.tree.root_node());
     let mut occurrences = extractor.occurrences;
@@ -200,6 +228,7 @@ pub fn extract(document: &Document) -> FileSymbols {
     symbols.defined_variables.extend(extractor.implied.iter().cloned());
     symbols.implied_macro_variables = extractor.implied;
     symbols.macros = extractor.signatures;
+    symbols.calls = extractor.calls;
     symbols
 }
 
@@ -274,6 +303,7 @@ impl Extractor<'_> {
                     let bare = text.trim_start_matches('%');
                     let start = name.start_byte() + (text.len() - bare.len());
                     self.push(SymbolKind::Macro, bare, start..name.end_byte(), None, false, None);
+                    self.call_arguments(node, bare);
                 }
             }
             "macro_variable" => self.macro_variable_reference(node),
@@ -405,6 +435,17 @@ impl Extractor<'_> {
             let parmbuff = node
                 .children_by_field_name("option", &mut cursor)
                 .any(|option| self.document.node_text(option).eq_ignore_ascii_case("parmbuff"));
+            let body = self.document.text[body_range(node)].to_ascii_lowercase();
+            let creates = parameters
+                .iter()
+                .filter_map(|parameter| {
+                    let name = self.document.node_text(parameter.child_by_field_name("name")?).to_ascii_lowercase();
+                    let exact = creates(&body, &name)?;
+                    let default = parameter.child_by_field_name("default");
+                    let default = default.map(|value| self.document.node_text(value).trim().to_string());
+                    Some(Created { parameter: name, exact, default })
+                })
+                .collect();
             self.signatures.push(MacroSignature {
                 name: self.document.node_text(name).to_ascii_lowercase(),
                 parameters: parameters
@@ -414,6 +455,7 @@ impl Extractor<'_> {
                     .collect(),
                 parmbuff,
                 can_write_by: can_write_by(&self.document.text[body_range(node)]),
+                creates,
             });
             let signature = match node.child_by_field_name("parameters") {
                 Some(list) => format!("%{}{}", self.document.node_text(name), collapse(self.document.node_text(list))),
@@ -432,6 +474,24 @@ impl Extractor<'_> {
                 self.macro_variable_definition(name, parameter, Some(detail));
             }
         }
+    }
+
+    /// Records the arguments of a macro call.
+    fn call_arguments(&mut self, call: Node, name: &str) {
+        let mut positional = Vec::new();
+        let mut keywords = Vec::new();
+        if let Some(arguments) = call.child_by_field_name("arguments") {
+            let mut cursor = arguments.walk();
+            for argument in arguments.named_children(&mut cursor).filter(|child| child.kind() == "macro_argument") {
+                let value = argument.child_by_field_name("value");
+                let value = value.map_or("", |value| self.document.node_text(value).trim()).to_string();
+                match argument.child_by_field_name("name") {
+                    Some(keyword) => keywords.push((self.document.node_text(keyword).to_ascii_lowercase(), value)),
+                    None => positional.push(value),
+                }
+            }
+        }
+        self.calls.push(MacroCall { name: name.to_ascii_lowercase(), positional, keywords });
     }
 
     /// Records the macro variable that the first argument of a call names when the argument is a quoted name, as in
@@ -693,6 +753,63 @@ fn body_range(definition: Node) -> std::ops::Range<usize> {
         .find(|child| child.kind().eq_ignore_ascii_case("%mend"))
         .map_or(definition.end_byte(), Node::start_byte);
     start..end.max(start)
+}
+
+/// Returns whether the lower-case body of a macro creates macro variables named by a parameter, with true for a target
+/// that is `&p` alone and false for a target that adds text to it. A target is the name of `%LET` or `%GLOBAL`, a name
+/// after `INTO :`, or a double-quoted string in the first argument of CALL SYMPUT, SYMPUTX or SYMPUTN. A parameter that
+/// a `%LOCAL` statement names creates nothing.
+// shortcut: statements are split at every `;`, also in comments and strings. Walk the tree when the grammar parses
+// PROC SQL and DATA steps inside macro bodies.
+fn creates(body: &str, parameter: &str) -> Option<bool> {
+    let is_name = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let starts_with_word =
+        |text: &str, word: &str| text.strip_prefix(word).is_some_and(|rest| !rest.bytes().next().is_some_and(is_name));
+    let reference = format!("&{parameter}");
+    let mut found: Option<bool> = None;
+    for (at, _) in body.match_indices(&reference) {
+        let after = body.as_bytes().get(at + reference.len()).copied();
+        if after.is_some_and(is_name) {
+            continue;
+        }
+        let alone = after.is_none_or(|byte| byte.is_ascii_whitespace() || matches!(byte, b'=' | b';' | b'"'));
+        let statement = body[body[..at].rfind(';').map_or(0, |end| end + 1)..at].trim_start();
+        let before = statement.trim_end();
+        let exact = if starts_with_word(statement, "%local") {
+            return None;
+        } else if starts_with_word(statement, "%global")
+            || before.ends_with("%let")
+            || before.ends_with(':') && has_word(statement, "into")
+        {
+            alone
+        } else if before.ends_with('"') {
+            let Some(first) = symput_first_argument(statement) else { continue };
+            alone && first
+        } else {
+            continue;
+        };
+        found = Some(found.unwrap_or(true) && exact);
+    }
+    found
+}
+
+/// Returns whether the end of a statement lies in the first argument of CALL SYMPUT, SYMPUTX or SYMPUTN, with true when
+/// that argument is only the opening quotation mark so far.
+fn symput_first_argument(statement: &str) -> Option<bool> {
+    let at = statement.rfind("symput")?;
+    let rest = statement[at + "symput".len()..].trim_start_matches(['x', 'n']).trim_start();
+    let argument = rest.strip_prefix('(')?;
+    let mut depth = 0;
+    for byte in argument.bytes() {
+        match byte {
+            b'(' => depth += 1,
+            b')' if depth == 0 => return None,
+            b')' => depth -= 1,
+            b',' if depth == 0 => return None,
+            _ => {}
+        }
+    }
+    Some(depth == 0 && argument.trim() == "\"")
 }
 
 /// Returns true when a text holds a word, a run of letters, digits and underscores, equal to a lower-case word

@@ -102,9 +102,12 @@ pub fn summary<'a>(findings: impl IntoIterator<Item = &'a Finding>) -> Value {
 }
 
 /// Indexes the files that can answer the questions of a check. A file that cannot hold a definition of a name that is
-/// asked for is read and not parsed. The data sets that an asked data set is made from are asked in turn.
+/// asked for is read and not parsed. The data sets that an asked data set is made from are asked in turn. When macro
+/// variables are asked, the calls of the indexed macros that create macro variables from their parameters are asked
+/// in turn.
 pub fn index_answers(workspace: &mut Workspace, files: &[PathBuf], questions: &Questions) {
     let mut asked = questions.tables.clone();
+    let mut calls_asked = questions.variables.is_empty();
     let mut questions = questions.clone();
     while !questions.is_empty() {
         let encoding = workspace.encoding;
@@ -131,15 +134,28 @@ pub fn index_answers(workspace: &mut Workspace, files: &[PathBuf], questions: &Q
         let tables: HashSet<String> = sources.filter(|name| !asked.contains(name)).collect();
         asked.extend(tables.iter().cloned());
         questions = Questions { tables, ..Questions::default() };
+        if !calls_asked {
+            calls_asked = true;
+            let creators = workspace.indexed.values().flat_map(|file| file.macros.iter());
+            let creators = creators.filter(|signature| !signature.creates.is_empty());
+            questions.calls = creators.map(|signature| signature.name.clone()).collect();
+        }
     }
 }
 
 /// Returns true when a text can define one of the names that are asked for.
 ///
 /// A definition writes the name without `&` or `%` directly before it. A macro is defined by `%macro`, a numbered
-/// range such as `into :v1-:v3` defines `v2` without writing it, and a data set is written with its member name.
+/// range such as `into :v1-:v3` defines `v2` without writing it, and a data set is written with its member name. A
+/// macro definition with a statement that can create macro variables from a parameter can define any asked macro
+/// variable, and a call of an asked macro is written with `%` and its name.
 fn could_answer(text: &str, questions: &Questions) -> bool {
     let text = text.to_ascii_lowercase();
+    let defines_macros = text.contains("%macro");
+    let creates = ["%let", "%global", "into", "symput"].iter().any(|word| text.contains(word));
+    if !questions.variables.is_empty() && defines_macros && creates {
+        return true;
+    }
     let prefix = |name: &str| {
         let prefix = name.trim_end_matches(|c: char| c.is_ascii_digit());
         (prefix.len() < name.len()).then(|| prefix.to_string())
@@ -149,7 +165,6 @@ fn could_answer(text: &str, questions: &Questions) -> bool {
     } else {
         HashSet::new()
     };
-    let defines_macros = text.contains("%macro");
     let members: HashSet<&str> =
         questions.tables.iter().filter_map(|table| table.split_once('.')).map(|(_, member)| member).collect();
     let is_name = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
@@ -163,6 +178,9 @@ fn could_answer(text: &str, questions: &Questions) -> bool {
         let end = start + bytes[start..].iter().take_while(|byte| is_name(**byte)).count();
         let name = &text[start..end];
         let reference = start > 0 && matches!(bytes[start - 1], b'&' | b'%');
+        if start > 0 && bytes[start - 1] == b'%' && questions.calls.contains(name) {
+            return true;
+        }
         if !reference
             && (questions.variables.contains(name)
                 || defines_macros && questions.macros.contains(name)
