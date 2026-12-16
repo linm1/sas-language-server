@@ -447,3 +447,63 @@ fn sas029_compares_data_set_names_without_letter_case() {
     let text = "data adsl;\n  set work.BASE;\n  if age < 65 then agegr1 = \"<65\";\n  else agegr1 = \">=65\";\nrun;\n";
     assert_eq!(spans(&found_in(&[base], text, "SAS029")), [(4, 17, 4, 23)]);
 }
+
+/// The agegr1 program that reads a data set first.
+fn reading(dataset: &str) -> String {
+    format!("data adsl;\n  set {dataset};\n  if age < 65 then agegr1 = \"<65\";\n  else agegr1 = \">=65\";\nrun;\n")
+}
+
+#[test]
+fn sas029_reports_when_the_creating_step_is_known_without_the_variable() {
+    let base = "data base;\n  set sashelp.class;\n  x = 1;\nrun;\n";
+    assert_eq!(spans(&found_in(&[base], &reading("base"), "SAS029")), [(4, 17, 4, 23)]);
+}
+
+#[test]
+fn sas029_has_no_finding_when_the_creating_step_generates_statements_or_names_the_variable() {
+    for statement in [
+        "%derive;",
+        "%include 'derive.sas';",
+        "&derive;",
+        "attrib agegr1 length=$5;",
+        "format agegr1 $5.;",
+        "call missing(agegr1);",
+    ] {
+        let base = format!("data base;\n  set sashelp.class;\n  {statement}\nrun;\n");
+        none_in(&[&base], &[&reading("base")], "SAS029");
+    }
+}
+
+#[test]
+fn sas029_has_no_finding_when_the_creating_step_reads_a_data_set_that_is_not_known() {
+    for creator in [
+        "data base;\n  set &inds;\nrun;\n",
+        "data base;\n  set raw.dm_&study;\nrun;\n",
+        "data base;\n  merge sashelp.class &extra;\nrun;\n",
+        "data base;\n  set _last_;\nrun;\n",
+        "proc sql;\n  create table base as select * from &inds;\nquit;\n",
+        "proc sql;\n  create table base as select * from (select name, age from sashelp.class);\nquit;\n",
+    ] {
+        none_in(&[creator], &[&reading("base")], "SAS029");
+    }
+}
+
+#[test]
+fn sas022_treats_a_body_statement_that_starts_with_an_ampersand_as_able_to_write_by() {
+    none_in(&[&m_dt_with("&bystmt;")], &[MERGE], "SAS022");
+    let assignment = m_dt_with("&dt = input(&dtc, ?? yymmdd10.);");
+    assert_eq!(spans(&found_in(&[&assignment], MERGE, "SAS022")), [(2, 3, 2, 8)]);
+}
+
+#[test]
+fn sas022_reads_a_quotation_mark_after_a_percent_sign_as_text() {
+    for statement in ["%put %str(Don%'t);\n  by usubjid;", "%let q = %str(%\");\n  by usubjid;"] {
+        none_in(&[&m_dt_with(statement)], &[MERGE], "SAS022");
+    }
+}
+
+#[test]
+fn sas022_counts_a_macro_call_in_a_double_quoted_string_of_the_body() {
+    none_in(&[&m_dt_with("x = \"%other\";")], &[MERGE], "SAS022");
+    assert_eq!(spans(&found_in(&[&m_dt_with("x = '%other';")], MERGE, "SAS022")), [(2, 3, 2, 8)]);
+}
