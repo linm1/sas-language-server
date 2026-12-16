@@ -108,7 +108,9 @@ pub fn findings(workspace: &Workspace, document: &Document) -> Vec<Finding> {
     } else {
         found.extend(errors.into_iter().map(|error| error.finding));
     }
-    if workspace.settings.diagnostics.undefined_macro_variables {
+    // A syntax error can hide the definitions that follow it, so SAS006 is left out of a document that has one.
+    let broken = found.iter().any(|finding| matches!(finding.rule, "SAS001" | "SAS002" | "SAS003" | "SAS008"));
+    if workspace.settings.diagnostics.undefined_macro_variables && !broken {
         undefined_macro_variables(workspace, document, &mut found);
     }
     if workspace.settings.diagnostics.unused_local_macro_variables {
