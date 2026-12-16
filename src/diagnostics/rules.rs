@@ -1,8 +1,8 @@
 //! The checks of the SAS tree, SAS004, SAS005, SAS010 to SAS030 of `docs/validation/CONTRACT.md`.
 //!
-//! One walk of the tree reports what the program alone shows and collects what needs the workspace: the macro
-//! variables of single-quoted strings, the macro calls and the data sets whose variables a check needs. `questions`
-//! names what the workspace has to answer, so that a caller can leave out the files that answer nothing.
+//! One walk of the tree reports what the program alone shows. It also collects what needs the workspace, which is the
+//! macro variables of single-quoted strings, the macro calls and the data sets whose variables a check needs.
+//! `questions` names what the workspace has to answer, so that a caller can leave out the files that answer nothing.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -164,7 +164,8 @@ fn macro_call(workspace: &Workspace, document: &Document, call: &Call, found: &m
         }
         return;
     };
-    // Equal definitions count as one, such as those of a file that is reachable under two spellings.
+    // Definitions that are equal by name, parameters and PARMBUFF count as one, such as those of a file that is reachable
+    // under two spellings.
     let different = |other: &&crate::analysis::MacroSignature| {
         (&other.name, &other.parameters, other.parmbuff)
             != (&definition.name, &definition.parameters, definition.parmbuff)
@@ -531,10 +532,9 @@ fn truncation(workspace: &Workspace, document: &Document, nodes: &[Node], scan: 
             .collect();
         let Some(reads) = reads else { continue };
         scan.read_tables.extend(reads.iter().cloned());
-        let read_elsewhere = reads.iter().any(|table| {
-            known_columns(workspace, document, table, 0)
-                .is_none_or(|columns| columns.iter().any(|column| column.eq_ignore_ascii_case(name)))
-        });
+        let read_elsewhere = reads
+            .iter()
+            .any(|table| known_columns(workspace, document, table, 0).is_none_or(|columns| columns.contains(name)));
         if read_elsewhere {
             continue;
         }
@@ -565,25 +565,26 @@ fn constant(document: &Document, node: Node) -> Option<String> {
     Some(inner.replace(&format!("{quote}{quote}"), &quote.to_string()))
 }
 
-/// Returns the variables that a data set can have, or nothing when a data set that it is made from is neither created
-/// in the workspace nor a known SASHELP data set. The variables of renames are added, and KEEP and DROP lists are not
-/// applied.
-fn known_columns(workspace: &Workspace, document: &Document, name: &str, depth: usize) -> Option<Vec<String>> {
+/// Returns the lower-case names of the variables that a data set can have, or nothing when it or a data set that it
+/// is made from is neither a known SASHELP data set nor created in the workspace by a complete step or query. Every
+/// name that occurs in such a step or query counts as a variable.
+fn known_columns(workspace: &Workspace, document: &Document, name: &str, depth: usize) -> Option<HashSet<String>> {
     if let Some(columns) = builtins::sashelp_columns(name) {
-        return Some(columns.iter().map(|column| column.to_string()).collect());
+        return Some(columns.iter().map(|column| column.to_ascii_lowercase()).collect());
     }
     // A data set that is made from itself has no known first version.
     if depth > 32 {
         return None;
     }
     let mut tables = files(workspace, document).flat_map(|file| file.tables.iter()).filter(|table| table.name == name);
-    let mut columns = Vec::new();
+    let mut columns = HashSet::new();
     let mut created = false;
     tables.try_for_each(|table| {
         created = true;
-        columns.extend(table.columns.iter().cloned());
-        let renamed = table.filters.iter().flat_map(|filter| filter.rename.iter().map(|(_, new)| new.clone()));
-        columns.extend(renamed);
+        if !table.complete {
+            return None;
+        }
+        columns.extend(table.names.iter().cloned());
         for source in &table.sources {
             columns.extend(known_columns(workspace, document, &source.name, depth + 1)?);
         }
@@ -615,7 +616,8 @@ fn identical_branches(document: &Document, statement: Node, found: &mut Vec<Find
 }
 
 /// Returns the tokens of the action of an IF statement without comments, with letters outside quoted strings in lower
-/// case. An empty action and one with macro code give nothing.
+/// case. An empty action gives nothing, and so does one with a macro node or with `&` or `%` before a letter or `_`
+/// outside single-quoted strings.
 fn action_tokens(document: &Document, action: Node) -> Option<Vec<String>> {
     let mut tokens = Vec::new();
     let mut stack = vec![action];
@@ -633,7 +635,15 @@ fn action_tokens(document: &Document, action: Node) -> Option<Vec<String>> {
         }
     }
     let empty = tokens.iter().all(|token| matches!(token.as_str(), "do" | "end" | ";"));
-    (!empty && !tokens.iter().any(|token| token.contains(['&', '%']))).then_some(tokens)
+    // The macro processor resolves `&name` and `%name` outside single-quoted strings.
+    let macro_text = |token: &String| {
+        !token.starts_with('\'')
+            && token
+                .as_bytes()
+                .windows(2)
+                .any(|pair| matches!(pair[0], b'&' | b'%') && (pair[1].is_ascii_alphabetic() || pair[1] == b'_'))
+    };
+    (!empty && !tokens.iter().any(macro_text)).then_some(tokens)
 }
 
 /// Returns the number of data sets that a MERGE statement reads, counting a data set list as two.

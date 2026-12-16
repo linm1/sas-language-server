@@ -701,14 +701,20 @@ pub fn has_word(text: &str, word: &str) -> bool {
     text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|part| part.eq_ignore_ascii_case(word))
 }
 
-/// Returns true when the body of a macro, outside comments and quoted strings, holds the word `by`, a `%INCLUDE` or a
-/// call of a macro that SAS does not supply.
-// shortcut: a quotation mark in macro text such as `%put Don't;` starts a string up to the next one, which can hide a
-// later `by`. Read the macro quoting functions when that happens in real programs.
+/// Returns true when the body of a macro can write a BY statement. That is so when the body holds the word `by` outside
+/// comments and quoted strings, a `%INCLUDE`, a call of a macro that SAS does not supply outside comments and
+/// single-quoted strings, or a statement that starts with `&` and is not an assignment such as `&name = ...;`. A
+/// quotation mark after `%` is text, as in `%str(Don%'t)`.
 fn can_write_by(body: &str) -> bool {
     let bytes = body.as_bytes();
     let find = |from: usize, what: &str| body[from..].find(what).map_or(body.len(), |index| from + index);
     let is_name = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let word_at = |at: usize| &body[at..at + bytes[at..].iter().take_while(|byte| is_name(**byte)).count()];
+    // A call is `%` and a name that is not a macro function or statement of SAS.
+    let calls = |at: usize| {
+        let word = word_at(at + 1).to_ascii_lowercase();
+        !word.is_empty() && (word == "inc" || word == "include" || !crate::builtins::is_sas_macro(&word))
+    };
     let mut statement_start = true;
     let mut at = 0;
     while at < bytes.len() {
@@ -720,27 +726,50 @@ fn can_write_by(body: &str) -> bool {
             at = (find(at + 2, "*/") + 2).min(body.len());
         } else if byte == b'%' && next == Some(b'*') || statement_start && byte == b'*' {
             at = (find(at, ";") + 1).min(body.len());
+        } else if byte == b'%' && matches!(next, Some(b'\'' | b'"')) {
+            at += 2;
+            statement_start = false;
         } else if byte == b'\'' || byte == b'"' {
             at += 1;
             while at < bytes.len() {
-                if bytes[at] == byte && bytes.get(at + 1) == Some(&byte) {
+                let escaped = bytes[at] == b'%' && matches!(bytes.get(at + 1), Some(b'\'' | b'"'));
+                if escaped || bytes[at] == byte && bytes.get(at + 1) == Some(&byte) {
                     at += 2;
                 } else if bytes[at] == byte {
                     at += 1;
                     break;
+                } else if byte == b'"' && bytes[at] == b'%' && calls(at) {
+                    return true;
                 } else {
                     at += 1;
                 }
             }
             statement_start = false;
-        } else if is_name(byte) {
-            let end = at + bytes[at..].iter().take_while(|byte| is_name(**byte)).count();
-            let word = body[at..end].to_ascii_lowercase();
-            let called = at > 0 && bytes[at - 1] == b'%';
-            if word == "by" || called && (word == "inc" || word == "include" || !crate::builtins::is_sas_macro(&word)) {
+        } else if statement_start && byte == b'&' {
+            let name = at + bytes[at..].iter().take_while(|byte| **byte == b'&').count();
+            let after = name + word_at(name).len();
+            if !body[after..].trim_start().starts_with('=') {
                 return true;
             }
-            at = end;
+            at = after;
+            statement_start = false;
+        } else if byte == b'%' && next.is_some_and(is_name) {
+            if calls(at) {
+                return true;
+            }
+            let word = word_at(at + 1);
+            if word.eq_ignore_ascii_case("by") {
+                return true;
+            }
+            at += 1 + word.len();
+            // The action of `%THEN` and `%ELSE` is a statement of its own.
+            statement_start = word.eq_ignore_ascii_case("then") || word.eq_ignore_ascii_case("else");
+        } else if is_name(byte) {
+            let word = word_at(at);
+            if word.eq_ignore_ascii_case("by") {
+                return true;
+            }
+            at += word.len();
             statement_start = false;
         } else {
             statement_start = byte == b';';
