@@ -58,6 +58,9 @@ programs, one defect each, marked `/*@class*/` on the defect line.
 - Asserted for the clean study: no error or warning except the findings listed in `KNOWN_GRAMMAR_GAPS` of
   `tests/clinical_eval.rs`. Each of them is valid SAS that the grammar does not parse, and each needs a change in
   tree-sitter-sas. A new finding on a clean file fails the test.
+- Asserted for the clean study by `clinical_clean_study_has_no_undefined_macro_variable_or_macro`: no SAS006 and no
+  SAS026 finding at any severity. 33 macro variables of the study are created by a corpus macro from a parameter, as
+  `%m_count(data=adam.adsl, mvar=n1);` and `%m_trtmeta(prefix=bign);`, and the calls define them.
 
 ## Catalogue
 
@@ -85,8 +88,8 @@ Static: decidable from the source text. Runtime: needs the data or a SAS session
 | ods_not_closed | static | drop the last close of a destination opened with FILE=; anchor at the open | SAS023 |
 | include_missing_file | static | misspell each literal `%include` path | SAS024 |
 | misspelled_keyword_param | static | misspell each keyword of each call of a corpus macro | SAS027 |
-| undefined_macro_var | static | misspell a defined `&var`, once per statement | none (SAS006 is info) |
-| undefined_macro_call | static | misspell each macro call | none (SAS026 is info) |
+| undefined_macro_var | static | misspell a defined `&var`, once per statement | SAS006 |
+| undefined_macro_call | static | misspell each macro call | SAS026 |
 | goto_missing_label | static | misspell each `goto`/`link` target | SAS005 |
 | data_do_without_end | static | drop each `end` of `do`/`select` | SAS002, SAS001 |
 | misspelled_function | static | misspell each function call | none |

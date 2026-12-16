@@ -422,6 +422,35 @@ fn clinical_eval() {
     assert!(failures.is_empty(), "{}\nsee {}", failures.join("\n"), output.display());
 }
 
+/// The clean study defines every macro variable it uses. 33 of them are created by a workspace macro from a parameter,
+/// such as `%m_count(data=adam.adsl, mvar=n1);` and `%m_trtmeta(prefix=bign);`, so the calls define them.
+#[test]
+fn clinical_clean_study_has_no_undefined_macro_variable_or_macro() {
+    let names: Vec<String> = corpus().iter().map(|s| s.path.clone()).collect();
+    let output = Command::new(env!("CARGO_BIN_EXE_sas-language-server"))
+        .args(["check", "--root", ".", "--format", "json", "--include-info"])
+        .args(&names)
+        .current_dir(manifest().join("tests/clinical"))
+        .env_remove("SAS_LANGUAGE_SERVER_SETTINGS")
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).expect("`check` writes the JSON of the contract");
+    assert_eq!(report["files"].as_array().map(Vec::len), Some(names.len()), "one entry per clean program");
+    let found: Vec<String> = report["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|file| {
+            let path = file["path"].as_str().unwrap_or("");
+            let found = file["findings"].as_array().into_iter().flatten();
+            found
+                .filter(|f| matches!(f["rule"].as_str(), Some("SAS006" | "SAS026")))
+                .map(move |f| format!("{path}:{} {}", f["line"], f["message"]))
+        })
+        .collect();
+    assert!(found.is_empty(), "{} findings:\n  {}", found.len(), found.join("\n  "));
+}
+
 /// Real-world programs that no language model wrote. Nothing is asserted about the findings: a person audits
 /// `target/external-sweep.json`.
 #[test]

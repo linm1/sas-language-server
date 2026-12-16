@@ -7,6 +7,8 @@ mod rule_tests;
 #[cfg(test)]
 mod rule_tests_text;
 #[cfg(test)]
+mod rule_tests_wave1b;
+#[cfg(test)]
 mod rule_tests_workspace;
 mod rules;
 
