@@ -17,7 +17,7 @@ Every finding has a rule ID, a severity (`error`, `warning`, `info`, `hint`), a 
 | SAS003 | error | `%MACRO` without `%MEND`. |
 | SAS004 | warning | `%MEND` names a different macro. |
 | SAS005 | warning | GOTO or LINK label not defined in the DATA step. |
-| SAS006 | info | Macro variable not defined in the workspace. |
+| SAS006 | warning | Macro variable not defined in the workspace. A call of a workspace macro defines the variables that the macro creates from a parameter with `%LET &p`, `%GLOBAL &p`, `INTO :&p` or the first argument of CALL SYMPUT, SYMPUTX or SYMPUTN: the argument value itself, or every name that starts with it when the target adds text to `&p`. |
 | SAS007 | hint | `%LOCAL` macro variable not used. |
 | SAS008 | error | Possible unbalanced quotation mark: in a file with a syntax error, a quoted string over several lines that holds a `;` and a later line that starts with a step or statement keyword, such as `run`, `quit`, `data`, `proc`, `%macro`, `%mend`, `%let`, `set`, `if` or `end`. |
 | SAS010 | error | PROC SORT with neither a BY nor a KEY statement. |
@@ -30,7 +30,7 @@ Every finding has a rule ID, a severity (`error`, `warning`, `info`, `hint`), a 
 | SAS023 | warning | ODS RTF, PDF, EXCEL, HTML, POWERPOINT, WORD or TAGSETS destination opened with FILE= or BODY= and not closed (`ods <dest> close;`, with the same `(id=...)` when the statement that opened it has one, or `ods _all_ close;`) later in the file. |
 | SAS024 | warning | `%INCLUDE` of a quoted literal relative path without `&` or `%` that does not exist relative to the workspace root or the including file's folder. Paths outside the roots are not checked. |
 | SAS025 | warning | `&name` inside a single-quoted string where `name` is a known macro variable, so SAS does not resolve it. Not reported in the arguments of SYMGET, SYMPUT, SYMPUTX, RESOLVE, CALL EXECUTE, PRX functions, `%NRSTR` or `%STR`, nor in a string that looks like generated code: a double-quoted part that holds `&`, or a `;` in text that starts with a statement or step keyword. |
-| SAS026 | info | Call of a macro that no file of the workspace or the autocall folders defines. |
+| SAS026 | warning | Call of a macro that no file of the workspace or the autocall folders defines. |
 | SAS027 | warning | Macro call with a keyword argument that is not a parameter of the macro, when the definitions of the workspace are all equal (name, parameters, `/ PARMBUFF`) and have no `/ PARMBUFF`. |
 | SAS028 | warning | IF-THEN/ELSE statement of a DATA step whose THEN and ELSE actions are the same after comments are removed, white space is made one space and letters outside quoted strings are compared without case. Not reported when the ELSE action is an IF statement, an action is empty, or an action holds a macro call, `%IF`, `%DO` or `&`. |
 | SAS029 | warning | Character constant cut by the length of a variable whose first occurrence in the DATA step assigns a shorter character constant, when the step names the variable in no LENGTH, ATTRIB, FORMAT, INFORMAT, ARRAY, RETAIN or INPUT statement and reads, before that assignment, no data set whose variables are unknown or include it. Both constants are ASCII. |
