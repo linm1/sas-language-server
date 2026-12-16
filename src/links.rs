@@ -6,10 +6,12 @@ use lsp_types::{DocumentLink, Url};
 use tree_sitter::Node;
 
 use crate::document::Document;
+use crate::roots::Roots;
 
 /// Returns a link for each quoted path of a %INCLUDE, LIBNAME or FILENAME statement that names an existing file or
-/// directory. A relative path is resolved against the directory of the document.
-pub fn document_links(document: &Document) -> Vec<DocumentLink> {
+/// directory. A relative path is resolved against the directory of the document. With roots, a path outside them gets
+/// no link and is not looked up.
+pub fn document_links(document: &Document, roots: Option<&Roots>) -> Vec<DocumentLink> {
     let base = document.uri.to_file_path().ok().and_then(|path| path.parent().map(Path::to_path_buf));
     let mut links = Vec::new();
     let mut stack = vec![document.tree.root_node()];
@@ -24,7 +26,7 @@ pub fn document_links(document: &Document) -> Vec<DocumentLink> {
             let strings: Vec<Node> =
                 node.children_by_field_name(field, &mut cursor).filter(|child| child.kind() == "string").collect();
             for string in strings {
-                if let Some(link) = link(document, string, base.as_deref()) {
+                if let Some(link) = link(document, string, base.as_deref(), roots) {
                     links.push(link);
                 }
             }
@@ -37,7 +39,7 @@ pub fn document_links(document: &Document) -> Vec<DocumentLink> {
 }
 
 /// Returns the link of a quoted path, or nothing when the path contains a macro reference or does not exist.
-fn link(document: &Document, string: Node, base: Option<&Path>) -> Option<DocumentLink> {
+fn link(document: &Document, string: Node, base: Option<&Path>, roots: Option<&Roots>) -> Option<DocumentLink> {
     let text = document.node_text(string);
     let inner = text.get(1..text.len().checked_sub(1)?)?;
     if inner.is_empty() || inner.contains('&') || inner.contains('%') {
@@ -45,7 +47,12 @@ fn link(document: &Document, string: Node, base: Option<&Path>) -> Option<Docume
     }
     let path = PathBuf::from(inner);
     let resolved = if path.is_absolute() { path } else { base?.join(path) };
-    if !resolved.exists() {
+    // With roots, the real path is the one that is checked and looked up.
+    let exists = match roots {
+        Some(roots) => roots.real(&resolved).is_some_and(|real| real.exists()),
+        None => resolved.exists(),
+    };
+    if !exists {
         return None;
     }
     let start = string.start_byte() + 1;
@@ -62,6 +69,7 @@ mod tests {
     use super::document_links;
     use crate::document::Document;
     use crate::language::Dialect;
+    use crate::roots::Roots;
     use crate::text::Encoding;
     use lsp_types::Url;
     use std::fs;
@@ -74,7 +82,9 @@ mod tests {
         let uri = Url::from_file_path(directory.join("main.sas")).unwrap();
         let text = "%include 'setup.sas';\n%include 'missing.sas';\nlibname out '.';\n";
         let document = Document::new(uri, Dialect::Sas, 1, text.to_string(), Encoding::Utf16);
-        let links = document_links(&document);
+        let links = document_links(&document, None);
+        let outside = Roots::new(std::slice::from_ref(&directory.join("nowhere")));
+        assert!(document_links(&document, Some(&outside)).is_empty());
         assert_eq!(links.len(), 2);
         assert!(links[0].target.as_ref().unwrap().path().ends_with("setup.sas"));
         assert_eq!(links[0].range.start.character, 10);

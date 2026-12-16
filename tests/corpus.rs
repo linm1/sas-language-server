@@ -60,7 +60,7 @@ fn runs_every_feature_on_the_corpus() {
         semantic::tokens(document, None);
         structure::document_symbols(document);
         structure::folding_ranges(document);
-        links::document_links(document);
+        links::document_links(document, None);
         let whole = lsp_types::Range::new(Position::new(0, 0), Position::new(document.lines.line_count() as u32, 0));
         inlay::inlay_hints(&workspace, document, whole);
         let lines = document.lines.line_count() as u32;

@@ -1,5 +1,5 @@
-//! The tools of the MCP mode, one for each request of the language server and one for its diagnostics, and the LSP
-//! parameters that each tool builds from its arguments.
+//! The tools of the MCP mode, which are the tools of the agent surface and one tool for each request of the language
+//! server and for its diagnostics, and the LSP parameters that the latter build from their arguments.
 
 use serde_json::{Value, json};
 
@@ -28,6 +28,20 @@ enum Shape {
     SemanticTokensDelta,
     /// The diagnostics tool, which sends no request.
     Diagnostics,
+    /// A tool of the agent surface, with 1-based positions in its arguments and results.
+    Agent(AgentTool),
+}
+
+/// The tools of the agent surface.
+#[derive(Clone, Copy)]
+pub enum AgentTool {
+    Validate,
+    Diagnose,
+    FindSymbol,
+    References,
+    RenameEdits,
+    Outline,
+    ExplainAt,
 }
 
 /// A tool of the MCP mode.
@@ -138,7 +152,94 @@ const fn tool(
     Tool { name, title, method, summary, groups, shape }
 }
 
-/// The tools in the order of `tools/list`.
+const OPTIONAL_FILE: Param = Param {
+    name: "file",
+    kind: Kind::Optional(&Kind::File),
+    description: "A SAS file, as an absolute path or a path relative to the first workspace root.",
+};
+const AT_FILE: Param =
+    Param { name: "file", kind: Kind::File, description: "A SAS file, absolute or relative to the first root." };
+const ONE_BASED: Kind = Kind::Integer { minimum: 1, maximum: None, default: None };
+const AT_LINE_NUMBER: Param = Param { name: "line", kind: ONE_BASED, description: "The 1-based line." };
+const COLUMN: Param = Param { name: "column", kind: ONE_BASED, description: "The 1-based column." };
+const OPTIONAL_LINE: Param = Param { name: "line", kind: Kind::Optional(&ONE_BASED), description: "The 1-based line." };
+const OPTIONAL_COLUMN: Param =
+    Param { name: "column", kind: Kind::Optional(&ONE_BASED), description: "The 1-based column." };
+const CODE: Param = Param {
+    name: "code",
+    kind: Kind::Optional(&Kind::Text { default: None }),
+    description: "SAS code to check instead of a file.",
+};
+const CONTEXT_FILE: Param = Param {
+    name: "context_file",
+    kind: Kind::Optional(&Kind::File),
+    description: "The file that `code` goes into, which supplies its surroundings.",
+};
+const AT_LINE: Param = Param {
+    name: "at_line",
+    kind: Kind::Optional(&ONE_BASED),
+    description: "The 1-based line of `context_file` before which `code` goes. Without it `code` goes at the end.",
+};
+const INCLUDE_INFO: Param = Param {
+    name: "include_info",
+    kind: Kind::Boolean { default: Some(false) },
+    description: "Also report information and hints.",
+};
+const OPTIONAL_QUERY: Param = Param {
+    name: "query",
+    kind: Kind::Optional(&Kind::Text { default: None }),
+    description: "A part of the name of the symbol.",
+};
+
+const AT: &[Param] = &[AT_FILE, AT_LINE_NUMBER, COLUMN];
+
+/// Returns a tool of the agent surface.
+const fn agent(
+    name: &'static str,
+    title: &'static str,
+    summary: &'static str,
+    groups: &'static [&'static [Param]],
+    tool: AgentTool,
+) -> Tool {
+    Tool { name, title, method: None, summary, groups, shape: Shape::Agent(tool) }
+}
+
+/// The tools that `tools/list` lists.
+pub static AGENT_TOOLS: [Tool; 7] = [
+    agent(
+        "validate_sas",
+        "Validate SAS",
+        "Check a SAS file, or code before it goes into a file, for errors and risky constructs. Give `file` or `code`.",
+        &[&[OPTIONAL_FILE, CODE, CONTEXT_FILE, AT_LINE, INCLUDE_INFO]],
+        AgentTool::Validate,
+    ),
+    agent(
+        "diagnose",
+        "Diagnose workspace",
+        "List the errors and warnings of every SAS file of the workspace, or of one file.",
+        &[&[OPTIONAL_FILE]],
+        AgentTool::Diagnose,
+    ),
+    agent(
+        "find_symbol",
+        "Find symbol",
+        "Find a macro, macro variable, data set or other symbol by name, or the definition of the one at a position.",
+        &[&[OPTIONAL_QUERY, OPTIONAL_FILE, OPTIONAL_LINE, OPTIONAL_COLUMN]],
+        AgentTool::FindSymbol,
+    ),
+    agent("references", "References", "Find every use of the symbol at a position.", &[AT], AgentTool::References),
+    agent(
+        "rename_edits",
+        "Rename edits",
+        "Return the edits that rename the symbol at a position. No file is changed.",
+        &[AT, &[NEW_NAME]],
+        AgentTool::RenameEdits,
+    ),
+    agent("outline", "Outline", "List the steps and macros of a file.", &[&[AT_FILE]], AgentTool::Outline),
+    agent("explain_at", "Explain", "Describe the symbol at a position.", &[AT], AgentTool::ExplainAt),
+];
+
+/// The tools of the language server, which `--legacy-tools` lists.
 pub static TOOLS: [Tool; 25] = [
     tool(
         "sas_hover",
@@ -343,11 +444,22 @@ pub static TOOLS: [Tool; 25] = [
 ];
 
 impl Tool {
-    /// Returns the parameter groups of the tool with the encoding parameter at the end.
+    /// Returns the parameter groups of the tool, with the encoding parameter at the end for the tools of the language
+    /// server.
     pub fn params(&self) -> Vec<&'static [Param]> {
         let mut groups = self.groups.to_vec();
-        groups.push(std::slice::from_ref(&ENCODING));
+        if self.agent().is_none() {
+            groups.push(std::slice::from_ref(&ENCODING));
+        }
         groups
+    }
+
+    /// Returns the kind of a tool of the agent surface.
+    pub fn agent(&self) -> Option<AgentTool> {
+        match self.shape {
+            Shape::Agent(tool) => Some(tool),
+            _ => None,
+        }
     }
 
     /// Returns the object of the tool in the result of `tools/list`.
@@ -408,7 +520,8 @@ impl Tool {
         let at = with(document.clone(), &[("position", position.clone())]);
         match self.shape {
             Shape::Position => at,
-            Shape::Document | Shape::Diagnostics => document,
+            // An agent tool builds its requests itself.
+            Shape::Document | Shape::Diagnostics | Shape::Agent(_) => document,
             Shape::References => {
                 with(at, &[("context", json!({ "includeDeclaration": argument("include_declaration") }))])
             }
@@ -430,10 +543,11 @@ impl Tool {
 
 /// Returns the tool with a name.
 pub fn find(name: &str) -> Option<&'static Tool> {
-    TOOLS.iter().find(|tool| tool.name == name)
+    AGENT_TOOLS.iter().chain(TOOLS.iter()).find(|tool| tool.name == name)
 }
 
 /// Returns the result of `tools/list`.
-pub fn list() -> Value {
-    json!({ "tools": TOOLS.iter().map(Tool::listing).collect::<Vec<_>>() })
+pub fn list(legacy: bool) -> Value {
+    let tools = AGENT_TOOLS.iter().chain(TOOLS.iter().filter(|_| legacy));
+    json!({ "tools": tools.map(Tool::listing).collect::<Vec<_>>() })
 }

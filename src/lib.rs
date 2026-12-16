@@ -2,6 +2,7 @@
 
 pub mod analysis;
 pub mod builtins;
+pub mod check;
 pub mod completion;
 pub mod context;
 pub mod diagnostics;
@@ -15,10 +16,12 @@ pub mod links;
 pub mod logging;
 pub mod mcp;
 pub mod navigation;
+pub mod roots;
 pub mod semantic;
 pub mod server;
 pub mod settings;
 pub mod signature;
 pub mod structure;
 pub mod text;
+pub mod validate;
 pub mod workspace;

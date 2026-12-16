@@ -1,24 +1,32 @@
 //! The `sas-language-server` executable, which speaks the Language Server Protocol, or the Model Context Protocol
-//! with `--mcp`, on standard input and output.
+//! with `--mcp`, on standard input and output, or checks files with `check`.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use lsp_server::Connection;
-use sas_language_server::mcp;
 use sas_language_server::server::Server;
+use sas_language_server::{check, mcp};
 
 const USAGE: &str = "\
 Usage: sas-language-server [--stdio]
-       sas-language-server --mcp [--root <dir>]...
+       sas-language-server --mcp [--root <dir>]... [--legacy-tools]
+       sas-language-server check [--root <dir>]... [--format text|json] [--fail-on error|warning] [--include-info] [FILE]...
+       sas-language-server check --hook claude|codex|copilot|antigravity [--root <dir>]...
 
-Runs the SAS, DS2 and CASL language server on standard input and output.
+Runs the SAS, DS2 and CASL language server on standard input and output, or checks files.
 
 Options:
   --stdio         Speak the Language Server Protocol. This is the default.
   --mcp           Speak the Model Context Protocol and offer the features of the server as tools.
-  --root <dir>    A workspace folder of the MCP server. The default is the current directory.
+  --root <dir>    A workspace folder of the MCP server or of check. The default is the current directory.
+  --legacy-tools  List the 25 sas_* tools of the MCP server in addition to its agent tools.
+  check           Check files and exit with 0 without findings, 1 with findings and 2 when a file cannot be checked.
+  --format        The output of check, text by default.
+  --fail-on       The lowest severity that makes check exit with 1, warning by default.
+  --include-info  Report information and hints too.
+  --hook <agent>  Check the files that the hook input of an agent on standard input names.
   --version       Print the version.
   --help          Print this text.
 ";
@@ -26,7 +34,9 @@ Options:
 /// What the command line asks for.
 enum Mode {
     Lsp,
-    Mcp(Vec<PathBuf>),
+    Mcp(Vec<PathBuf>, bool),
+    /// The arguments after `check`.
+    Check(Vec<OsString>),
     /// Print a text on standard output and exit with code 0.
     Print(String),
 }
@@ -38,7 +48,11 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Mode::Lsp) => serve_lsp(),
-        Ok(Mode::Mcp(roots)) => serve_mcp(roots),
+        Ok(Mode::Mcp(roots, legacy_tools)) => serve_mcp(roots, legacy_tools),
+        Ok(Mode::Check(arguments)) => check::run(arguments).unwrap_or_else(|message| {
+            eprintln!("{message}\n\n{USAGE}");
+            ExitCode::from(2)
+        }),
         Err(message) => {
             eprintln!("{message}\n\n{USAGE}");
             ExitCode::from(2)
@@ -49,8 +63,11 @@ fn main() -> ExitCode {
 /// Reads the arguments in order. `--help` and `--version` end the reading when they are reached, and a usage error
 /// before them ends it with the message of the error.
 fn parse_arguments(arguments: impl Iterator<Item = OsString>) -> Result<Mode, String> {
-    let mut arguments = arguments;
-    let (mut stdio, mut mcp) = (false, false);
+    let mut arguments = arguments.peekable();
+    if arguments.next_if(|argument| argument == "check").is_some() {
+        return Ok(Mode::Check(arguments.collect()));
+    }
+    let (mut stdio, mut mcp, mut legacy_tools) = (false, false, false);
     let mut roots = Vec::new();
     while let Some(argument) = arguments.next() {
         match argument.to_string_lossy().as_ref() {
@@ -63,6 +80,7 @@ fn parse_arguments(arguments: impl Iterator<Item = OsString>) -> Result<Mode, St
             "--stdio" => stdio = true,
             "--mcp" if stdio => return Err("--mcp cannot be combined with --stdio".to_string()),
             "--mcp" => mcp = true,
+            "--legacy-tools" => legacy_tools = true,
             "--root" if stdio => return Err("--root cannot be combined with --stdio".to_string()),
             "--root" => {
                 let directory = arguments.next().ok_or("--root needs a directory")?;
@@ -72,7 +90,8 @@ fn parse_arguments(arguments: impl Iterator<Item = OsString>) -> Result<Mode, St
         }
     }
     match (mcp, roots.is_empty()) {
-        (true, _) => Ok(Mode::Mcp(roots)),
+        (true, _) => Ok(Mode::Mcp(roots, legacy_tools)),
+        (false, _) if legacy_tools => Err("--legacy-tools needs --mcp".to_string()),
         (false, true) => Ok(Mode::Lsp),
         (false, false) => Err("--root needs --mcp".to_string()),
     }
@@ -106,7 +125,7 @@ fn serve_lsp() -> ExitCode {
 }
 
 /// Runs the MCP server until standard input ends. Without roots the current directory is the only root.
-fn serve_mcp(roots: Vec<PathBuf>) -> ExitCode {
+fn serve_mcp(roots: Vec<PathBuf>, legacy_tools: bool) -> ExitCode {
     let roots = if roots.is_empty() {
         match std::env::current_dir() {
             Ok(directory) => vec![directory],
@@ -118,7 +137,7 @@ fn serve_mcp(roots: Vec<PathBuf>) -> ExitCode {
     } else {
         roots
     };
-    match mcp::serve(roots) {
+    match mcp::serve(roots, legacy_tools) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("sas-language-server: {error}");

@@ -4,6 +4,7 @@
 //! Each message is one JSON-RPC 2.0 object on one line. The server answers requests in order, sends no requests or
 //! notifications, and exits when standard input ends. Logs go to standard error.
 
+mod agent;
 mod arguments;
 mod documents;
 mod session;
@@ -23,15 +24,13 @@ use session::Session;
 /// The protocol versions that `initialize` accepts. The last one is the latest.
 const PROTOCOL_VERSIONS: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 
-/// The environment variable that holds the settings in the format of the LSP initialization options.
-const SETTINGS_VARIABLE: &str = "SAS_LANGUAGE_SERVER_SETTINGS";
-
 /// The `instructions` of the result of `initialize`.
-const INSTRUCTIONS: &str = "Tools for SAS, DS2 and CASL programs from sas-language-server. Lines and characters are \
-0-based. The encoding argument selects the unit of every character offset in the arguments and the results, utf-16 \
-code units by default or utf-8 bytes. A file is an absolute path, a path relative to the first workspace root or a \
-file: URI. The tools read the files on disk at every call. No tool changes a file. Rename, formatting and code \
-actions return edits that the agent applies itself.";
+const INSTRUCTIONS: &str = "Tools for SAS, DS2 and CASL programs from sas-language-server. After you write or change a \
+program, call validate_sas with the file, or check code with it before you put it into a file, and correct what it \
+reports. The tools validate_sas, diagnose, find_symbol, references, rename_edits, outline and explain_at count lines \
+and columns from 1, and a column counts UTF-16 code units. The sas_* tools count lines and characters from 0, in the \
+unit of their encoding argument. Every file is inside a workspace root and is an absolute path, a path relative to the \
+first root or a file: URI. The tools read the files on disk at every call. No tool changes a file.";
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
@@ -42,10 +41,10 @@ const INVALID_PARAMS: i64 = -32602;
 type Failure = (i64, String);
 
 /// Reads messages from standard input and writes the responses to standard output until standard input ends.
-pub fn serve(roots: Vec<PathBuf>) -> io::Result<()> {
-    let settings = settings_from_environment();
+pub fn serve(roots: Vec<PathBuf>, legacy_tools: bool) -> io::Result<()> {
+    let settings = Settings::from_environment();
     logging::info(format_args!("MCP server started with roots {roots:?} and settings {settings:?}"));
-    let mut session = Session::new(roots, settings);
+    let mut session = Session::new(roots, settings, legacy_tools);
     let mut input = io::stdin().lock();
     let mut line = Vec::new();
     loop {
@@ -59,27 +58,6 @@ pub fn serve(roots: Vec<PathBuf>) -> io::Result<()> {
             output.flush()?;
         }
     }
-}
-
-/// Reads the settings from the environment. An unset or empty variable gives the default settings, and a value that
-/// is not a JSON object or does not decode gives the default settings and a warning.
-fn settings_from_environment() -> Settings {
-    let Some(text) = std::env::var_os(SETTINGS_VARIABLE) else { return Settings::default() };
-    let text = text.to_string_lossy();
-    if text.trim().is_empty() {
-        return Settings::default();
-    }
-    let decoded = serde_json::from_str::<Value>(&text).map_err(|error| error.to_string()).and_then(|value| {
-        if value.is_object() {
-            Settings::decode(&value).map_err(|error| error.to_string())
-        } else {
-            Err("the value is not a JSON object".to_string())
-        }
-    });
-    decoded.unwrap_or_else(|error| {
-        logging::warn(format_args!("{SETTINGS_VARIABLE} is ignored because it does not decode: {error}"));
-        Settings::default()
-    })
 }
 
 /// Returns the response to one line of input, or nothing for a blank line, a notification or a response.
@@ -136,7 +114,7 @@ fn dispatch(session: &mut Session, method: &str, params: Option<&Value>) -> Resu
     match method {
         "initialize" => Ok(initialize(params)),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(tools::list()),
+        "tools/list" => Ok(tools::list(session.legacy_tools())),
         "tools/call" => call(session, params),
         _ => Err((METHOD_NOT_FOUND, format!("Method not found: {method}"))),
     }

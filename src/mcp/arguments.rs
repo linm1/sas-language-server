@@ -27,6 +27,8 @@ pub enum Kind {
     Object,
     /// An array of objects, empty by default.
     Objects,
+    /// A parameter that a call can leave out and that then has no value.
+    Optional(&'static Kind),
 }
 
 /// A parameter of a tool.
@@ -56,12 +58,21 @@ impl Param {
             Kind::Text { default } => default.map(Value::from),
             Kind::Encoding => Some(Value::from(ENCODINGS[0])),
             Kind::Objects => Some(json!([])),
+            Kind::Optional(_) => None,
+        }
+    }
+
+    /// Returns the kind of the values of the parameter.
+    fn value_kind(&self) -> Kind {
+        match self.kind {
+            Kind::Optional(kind) => *kind,
+            kind => kind,
         }
     }
 
     /// Returns the JSON schema of the parameter.
     fn schema(&self) -> Value {
-        let mut schema = match self.kind {
+        let mut schema = match self.value_kind() {
             Kind::File | Kind::Text { .. } => json!({ "type": "string" }),
             Kind::Integer { minimum, maximum: None, .. } => json!({ "type": "integer", "minimum": minimum }),
             Kind::Integer { minimum, maximum: Some(maximum), .. } => {
@@ -71,6 +82,7 @@ impl Param {
             Kind::Encoding => json!({ "type": "string", "enum": ENCODINGS }),
             Kind::Object => json!({ "type": "object" }),
             Kind::Objects => json!({ "type": "array", "items": { "type": "object" } }),
+            Kind::Optional(_) => json!({}),
         };
         if let Some(default) = self.default() {
             schema["default"] = default;
@@ -82,7 +94,7 @@ impl Param {
     /// Returns the value of an argument when it has the type of the parameter and meets its constraints. An integer
     /// is returned as an unsigned 64 bit integer.
     fn accept(&self, value: &Value) -> Option<Value> {
-        match self.kind {
+        match self.value_kind() {
             Kind::Integer { minimum, maximum, .. } => integer(value)
                 .filter(|number| *number >= minimum && maximum.is_none_or(|maximum| *number <= maximum))
                 .map(Value::from),
@@ -92,19 +104,20 @@ impl Param {
 
     /// Returns true when a value that is not an integer has the type of the parameter and meets its constraints.
     fn accepts(&self, value: &Value) -> bool {
-        match self.kind {
+        match self.value_kind() {
             Kind::File | Kind::Text { .. } => value.is_string(),
             Kind::Integer { .. } => false,
             Kind::Boolean { .. } => value.is_boolean(),
             Kind::Encoding => value.as_str().is_some_and(|name| ENCODINGS.contains(&name)),
             Kind::Object => value.is_object(),
             Kind::Objects => value.as_array().is_some_and(|items| items.iter().all(Value::is_object)),
+            Kind::Optional(_) => false,
         }
     }
 
     /// Returns the text that says which values the parameter accepts.
     fn expectation(&self) -> String {
-        match self.kind {
+        match self.value_kind() {
             Kind::File => "a string with a path or a file: URI".to_string(),
             Kind::Text { .. } => "a string".to_string(),
             Kind::Integer { minimum, maximum: None, .. } => format!("an integer of at least {minimum}"),
@@ -113,6 +126,7 @@ impl Param {
             Kind::Encoding => format!("\"{}\" or \"{}\"", ENCODINGS[0], ENCODINGS[1]),
             Kind::Object => "an object".to_string(),
             Kind::Objects => "an array of objects".to_string(),
+            Kind::Optional(_) => "left out".to_string(),
         }
     }
 }
@@ -133,7 +147,10 @@ fn integer(value: &Value) -> Option<u64> {
 pub fn input_schema(groups: &[&[Param]]) -> Value {
     let params = || groups.iter().flat_map(|group| group.iter());
     let properties: Map<String, Value> = params().map(|param| (param.name.to_string(), param.schema())).collect();
-    let required: Vec<&str> = params().filter(|param| param.default().is_none()).map(|param| param.name).collect();
+    let required: Vec<&str> = params()
+        .filter(|param| param.default().is_none() && !matches!(param.kind, Kind::Optional(_)))
+        .map(|param| param.name)
+        .collect();
     json!({ "type": "object", "properties": properties, "required": required })
 }
 
@@ -146,6 +163,7 @@ pub fn check(groups: &[&[Param]], arguments: &Map<String, Value>) -> Result<Argu
             Some(value) => param
                 .accept(value)
                 .ok_or_else(|| format!("Invalid arguments: `{}` must be {}.", param.name, param.expectation()))?,
+            None if matches!(param.kind, Kind::Optional(_)) => continue,
             None => param.default().ok_or_else(|| format!("Invalid arguments: `{}` is required.", param.name))?,
         };
         checked.insert(param.name.to_string(), value);

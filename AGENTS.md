@@ -43,3 +43,7 @@ A change is made by separate agents in four steps. An agent that has not seen th
 ## Comments and documentation
 
 Comments state what the code does and under what condition, in plain sentences. Clauses are not joined with colons, semicolons or dashes. A comment does not describe the change that introduced it. Documentation files describe the current behaviour of the code.
+
+## Editing SAS files
+
+After editing a `.sas` file, call the `validate_sas` tool of the `sas` MCP server with that file, and fix the errors and warnings that it reports.

@@ -40,6 +40,7 @@ use serde::de::DeserializeOwned;
 use crate::analysis::FileSymbols;
 use crate::document::Document;
 use crate::language::Dialect;
+use crate::roots::Roots;
 use crate::settings::Settings;
 use crate::text::Encoding;
 use crate::workspace::{Workspace, is_skipped, is_source_file, read_symbols, source_files};
@@ -74,6 +75,8 @@ pub struct Server {
     /// The autocall directories of the settings as absolute paths.
     autocall: Vec<PathBuf>,
     dynamic_watchers: bool,
+    /// True when no request may look at a file outside the roots, as in the MCP mode.
+    confined: bool,
     /// True when the client shows work done progress that the server starts.
     progress: bool,
     /// Tells the first indexing thread whether the client created the progress token.
@@ -182,6 +185,7 @@ impl Server {
             params.capabilities.window.as_ref().and_then(|window| window.work_done_progress).unwrap_or(false);
         let mut workspace = Workspace::new(encoding);
         workspace.settings = Settings::from_value(params.initialization_options.as_ref());
+        workspace.roots = Roots::new(&roots);
         let autocall = workspace.settings.autocall_directories(&roots);
         let (indexed_sender, indexed_receiver) = crossbeam_channel::unbounded();
         Server {
@@ -189,6 +193,7 @@ impl Server {
             roots,
             autocall,
             dynamic_watchers,
+            confined: false,
             progress,
             progress_ready: None,
             indexed_sender,
@@ -201,10 +206,13 @@ impl Server {
 
     /// Creates a server for the MCP mode from its workspace roots and settings. The server starts no thread and
     /// reads no file. The MCP mode reads the files of the roots and of the autocall directories into the workspace.
-    pub fn for_agent(roots: Vec<PathBuf>, settings: Settings, encoding: Encoding) -> Server {
+    /// The roots are the ones the session checked at its start, so that a root retargeted later is not trusted.
+    pub fn for_agent(roots: &Roots, settings: Settings, encoding: Encoding) -> Server {
         let mut server = Server::new(&InitializeParams::default(), encoding);
-        server.autocall = settings.autocall_directories(&roots);
-        server.roots = roots;
+        server.autocall = settings.autocall_directories(roots.directories());
+        server.workspace.roots = roots.clone();
+        server.roots = roots.directories().to_vec();
+        server.confined = true;
         server.workspace.settings = settings;
         server
     }
@@ -543,7 +551,7 @@ impl Server {
             }),
             DocumentLinkRequest::METHOD => {
                 with_document(workspace, request, |document, _: lsp_types::DocumentLinkParams| {
-                    links::document_links(document)
+                    links::document_links(document, self.confined.then_some(&self.workspace.roots))
                 })
             }
             FoldingRangeRequest::METHOD => {
@@ -722,6 +730,7 @@ impl Server {
                         self.roots.push(root);
                     }
                 }
+                self.workspace.roots = Roots::new(&self.roots);
                 if !job.is_empty() {
                     self.spawn_indexer(connection, job, None);
                 }

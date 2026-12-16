@@ -88,6 +88,10 @@ pub struct FileSymbols {
     pub dynamic_macro_variables: bool,
     /// The lower-case names of the macro variables inside numbered ranges such as `:v1 - :v9`, without the two ends.
     pub implied_macro_variables: Vec<String>,
+    /// The lower-case names of the macro variables that the file defines, implied names included.
+    pub defined_variables: HashSet<String>,
+    /// The parameters of each macro definition of the file.
+    pub macros: Vec<MacroSignature>,
     /// The indexes in `occurrences` of each kind and name.
     names: HashMap<(SymbolKind, String), Vec<usize>>,
 }
@@ -99,7 +103,33 @@ impl FileSymbols {
         for (index, occurrence) in occurrences.iter().enumerate() {
             names.entry((occurrence.kind, occurrence.name.clone())).or_default().push(index);
         }
-        FileSymbols { occurrences, tables, dynamic_macro_variables, implied_macro_variables: Vec::new(), names }
+        let defined_variables = occurrences
+            .iter()
+            .filter(|occurrence| occurrence.definition && occurrence.kind == SymbolKind::MacroVariable)
+            .map(|occurrence| occurrence.name.clone())
+            .collect();
+        FileSymbols {
+            occurrences,
+            tables,
+            dynamic_macro_variables,
+            implied_macro_variables: Vec::new(),
+            defined_variables,
+            macros: Vec::new(),
+            names,
+        }
+    }
+
+    /// Returns the symbols that only name the macro definitions of the file with their signatures.
+    pub fn macros_only(self) -> FileSymbols {
+        let definitions = self
+            .occurrences
+            .into_iter()
+            .filter(|occurrence| occurrence.definition && occurrence.kind == SymbolKind::Macro)
+            .map(|occurrence| Occurrence { documentation: None, ..occurrence })
+            .collect();
+        let mut symbols = FileSymbols::new(definitions, Vec::new(), false);
+        symbols.macros = self.macros;
+        symbols
     }
 
     /// Returns the definitions of the file.
@@ -116,6 +146,15 @@ impl FileSymbols {
     }
 }
 
+/// The name and parameters of a macro definition, in lower case.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MacroSignature {
+    pub name: String,
+    pub parameters: Vec<String>,
+    /// True when the definition has the option `/ PARMBUFF`, with which it accepts any argument.
+    pub parmbuff: bool,
+}
+
 /// The names that are local to an enclosing macro definition.
 struct MacroScope {
     range: Range,
@@ -130,6 +169,7 @@ struct Extractor<'document> {
     steps: Vec<Range>,
     dynamic_macro_variables: bool,
     implied: Vec<String>,
+    signatures: Vec<MacroSignature>,
 }
 
 /// Extracts the occurrences and data set shapes of a document and of the DS2 and CASL programs in it.
@@ -146,6 +186,7 @@ pub fn extract(document: &Document) -> FileSymbols {
         steps: Vec::new(),
         dynamic_macro_variables: false,
         implied: Vec::new(),
+        signatures: Vec::new(),
     };
     extractor.visit(document.tree.root_node());
     let mut occurrences = extractor.occurrences;
@@ -153,7 +194,9 @@ pub fn extract(document: &Document) -> FileSymbols {
         program::extract(document, embedded.dialect, &embedded.tree, &embedded.text, embedded.offset, &mut occurrences);
     }
     let mut symbols = FileSymbols::new(occurrences, tables::extract(document), extractor.dynamic_macro_variables);
+    symbols.defined_variables.extend(extractor.implied.iter().cloned());
     symbols.implied_macro_variables = extractor.implied;
+    symbols.macros = extractor.signatures;
     symbols
 }
 
@@ -355,6 +398,19 @@ impl Extractor<'_> {
         }
         collect_locals(node, self.document, &mut locals);
         if let Some(name) = identifier_field(node, "name") {
+            let mut cursor = node.walk();
+            let parmbuff = node
+                .children_by_field_name("option", &mut cursor)
+                .any(|option| self.document.node_text(option).eq_ignore_ascii_case("parmbuff"));
+            self.signatures.push(MacroSignature {
+                name: self.document.node_text(name).to_ascii_lowercase(),
+                parameters: parameters
+                    .iter()
+                    .filter_map(|parameter| parameter.child_by_field_name("name"))
+                    .map(|name| self.document.node_text(name).to_ascii_lowercase())
+                    .collect(),
+                parmbuff,
+            });
             let signature = match node.child_by_field_name("parameters") {
                 Some(list) => format!("%{}{}", self.document.node_text(name), collapse(self.document.node_text(list))),
                 None => format!("%{}", self.document.node_text(name)),

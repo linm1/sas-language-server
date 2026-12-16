@@ -1,3 +1,9 @@
+# .codex/hooks.json checks every edited SAS file. Codex runs it only with the hooks feature, which the lines below
+# turn on for a version that does not have it on by default, and after the hook is trusted with /hooks.
+#
+# [features]
+# hooks = true
+
 [mcp_servers.sas]
 command = "sas-language-server"
 args = ["--mcp"]

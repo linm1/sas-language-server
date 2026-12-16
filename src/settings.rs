@@ -5,6 +5,11 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::logging;
+
+/// The environment variable that holds the settings in the format of the LSP initialization options.
+const SETTINGS_VARIABLE: &str = "SAS_LANGUAGE_SERVER_SETTINGS";
+
 /// The settings of the server.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -14,6 +19,8 @@ pub struct Settings {
     pub autocall: Vec<String>,
     /// The names of macro variables that are defined outside the workspace, such as in an autoexec file.
     pub macro_variables: Vec<String>,
+    /// The names of procedures that SAS has beyond the list of the server, such as those of other products.
+    pub procedures: Vec<String>,
     pub diagnostics: DiagnosticSettings,
 }
 
@@ -34,6 +41,32 @@ impl Default for DiagnosticSettings {
 }
 
 impl Settings {
+    /// Reads the settings from the environment of the MCP mode and of the `check` command. An unset or empty variable
+    /// gives the default settings, and a value that is not a JSON object or does not decode gives the default settings
+    /// and a warning.
+    pub fn from_environment() -> Settings {
+        Settings::try_from_environment().unwrap_or_else(|error| {
+            logging::warn(format_args!("{SETTINGS_VARIABLE} is ignored because it does not decode: {error}"));
+            Settings::default()
+        })
+    }
+
+    /// As `from_environment`, with the error of a value that does not decode in place of the warning.
+    pub fn try_from_environment() -> Result<Settings, String> {
+        let Some(text) = std::env::var_os(SETTINGS_VARIABLE) else { return Ok(Settings::default()) };
+        let text = text.to_string_lossy();
+        if text.trim().is_empty() {
+            return Ok(Settings::default());
+        }
+        serde_json::from_str::<Value>(&text).map_err(|error| error.to_string()).and_then(|value| {
+            if value.is_object() {
+                Settings::decode(&value).map_err(|error| error.to_string())
+            } else {
+                Err("the value is not a JSON object".to_string())
+            }
+        })
+    }
+
     /// Reads the settings from a JSON value. The value is either the settings object itself or an object with the
     /// settings under the key `sasLanguageServer` or `sas`. A value that does not decode gives the default settings.
     pub fn from_value(value: Option<&Value>) -> Settings {
