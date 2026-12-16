@@ -757,8 +757,9 @@ fn body_range(definition: Node) -> std::ops::Range<usize> {
 
 /// Returns whether the lower-case body of a macro creates macro variables named by a parameter, with true for a target
 /// that is `&p` alone and false for a target that adds text to it. A target is the name of `%LET` or `%GLOBAL`, a name
-/// after `INTO :`, or a double-quoted string in the first argument of CALL SYMPUT, SYMPUTX or SYMPUTN. A parameter that
-/// a `%LOCAL` statement names creates nothing.
+/// after `INTO :`, or a double-quoted string in the first argument of CALL SYMPUT, SYMPUTX or SYMPUTN. Such a string is
+/// `&p` alone only when its closing quotation mark ends the argument. A parameter that a `%LOCAL` statement names as
+/// `&p` alone creates nothing.
 // shortcut: statements are split at every `;`, also in comments and strings. Walk the tree when the grammar parses
 // PROC SQL and DATA steps inside macro bodies.
 fn creates(body: &str, parameter: &str) -> Option<bool> {
@@ -776,7 +777,10 @@ fn creates(body: &str, parameter: &str) -> Option<bool> {
         let statement = body[body[..at].rfind(';').map_or(0, |end| end + 1)..at].trim_start();
         let before = statement.trim_end();
         let exact = if starts_with_word(statement, "%local") {
-            return None;
+            if after.is_none_or(|byte| byte.is_ascii_whitespace() || byte == b';') {
+                return None;
+            }
+            continue;
         } else if starts_with_word(statement, "%global")
             || before.ends_with("%let")
             || before.ends_with(':') && has_word(statement, "into")
@@ -784,7 +788,9 @@ fn creates(body: &str, parameter: &str) -> Option<bool> {
             alone
         } else if before.ends_with('"') {
             let Some(first) = symput_first_argument(statement) else { continue };
-            alone && first
+            // The closing quotation mark has to end the argument.
+            let closes = after == Some(b'"') && body[at + reference.len() + 1..].trim_start().starts_with([',', ')']);
+            closes && first
         } else {
             continue;
         };
