@@ -703,9 +703,13 @@ pub fn has_word(text: &str, word: &str) -> bool {
 
 /// Returns true when the body of a macro can write a BY statement. That is so when the body holds the word `by` outside
 /// comments and quoted strings, a `%INCLUDE`, a call of a macro that SAS does not supply outside comments and
-/// single-quoted strings, or a statement that starts with `&` and is not an assignment such as `&name = ...;`. A
-/// quotation mark after `%` is text, as in `%str(Don%'t)`.
+/// single-quoted strings, or a statement that starts with `&` and is not an assignment such as `&name = ...;`. A body
+/// with a quotation mark after `%` can write one too, because the macro processor reads such a mark as text only in
+/// some places, so the strings of the body are not known.
 fn can_write_by(body: &str) -> bool {
+    if body.contains("%'") || body.contains("%\"") {
+        return true;
+    }
     let bytes = body.as_bytes();
     let find = |from: usize, what: &str| body[from..].find(what).map_or(body.len(), |index| from + index);
     let is_name = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
@@ -726,14 +730,10 @@ fn can_write_by(body: &str) -> bool {
             at = (find(at + 2, "*/") + 2).min(body.len());
         } else if byte == b'%' && next == Some(b'*') || statement_start && byte == b'*' {
             at = (find(at, ";") + 1).min(body.len());
-        } else if byte == b'%' && matches!(next, Some(b'\'' | b'"')) {
-            at += 2;
-            statement_start = false;
         } else if byte == b'\'' || byte == b'"' {
             at += 1;
             while at < bytes.len() {
-                let escaped = bytes[at] == b'%' && matches!(bytes.get(at + 1), Some(b'\'' | b'"'));
-                if escaped || bytes[at] == byte && bytes.get(at + 1) == Some(&byte) {
+                if bytes[at] == byte && bytes.get(at + 1) == Some(&byte) {
                     at += 2;
                 } else if bytes[at] == byte {
                     at += 1;
