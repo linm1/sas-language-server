@@ -267,6 +267,19 @@ fn does_not_read_a_root_that_was_retargeted_to_an_outside_folder() {
 }
 
 #[test]
+fn does_not_trust_a_root_retargeted_before_the_first_call() {
+    let base = tree("root-retarget-early", &[("inner/x.sas", "data a; run;\n"), ("outside/y.sas", SECRET)]);
+    let root = base.join("root");
+    link(&root, &base.join("inner"));
+    let mut mcp = Mcp::serve(base.clone(), std::slice::from_ref(&root), None);
+    // A call that fails its argument check waits for the start of the server without creating a state.
+    mcp.error("validate_sas", json!({}));
+    link(&root, &base.join("outside"));
+    assert_eq!(mcp.ok("diagnose", json!({})), json!({ "files": [] }));
+    assert_eq!(mcp.ok("find_symbol", json!({ "query": "secret" })), json!([]));
+}
+
+#[test]
 fn an_autocall_folder_outside_the_roots_gives_macro_definitions_only() {
     let calls = "%secret_macro(q=1)\n%put &secret_variable;\nfootnote '&secret_variable';\n";
     let base = tree("autocall-outside", &[("root/calls.sas", calls), ("autocall/secret_macro.sas", SECRET)]);
@@ -310,6 +323,15 @@ fn diagnoses_the_files_of_every_root_with_relative_paths() {
 }
 
 #[test]
+fn diagnose_names_a_shadowed_file_of_the_second_root_by_its_absolute_path() {
+    let base = tree("shadowed", &[("one/build.sas", "data a; run;\n"), ("two/build.sas", "proc sort data=a; run;\n")]);
+    let mut mcp = Mcp::serve(base.clone(), &[base.join("one"), base.join("two")], None);
+    let file = mcp.ok("diagnose", json!({}))["files"][0]["file"].as_str().unwrap().to_string();
+    assert!(file.ends_with("two/build.sas") && file != "build.sas", "{file}");
+    assert_eq!(mcp.ok("validate_sas", json!({ "file": file }))["valid"], false);
+}
+
+#[test]
 fn takes_back_a_relative_path_of_the_second_root() {
     let bad = "proc sort data=a; run;\n";
     let base = tree("second-root", &[("one/a.sas", "data a; run;\n"), ("two/sub/b.sas", bad)]);
@@ -328,11 +350,10 @@ fn renames_and_references_leave_out_an_autocall_folder_outside_the_roots() {
     let position = json!({ "file": "calls.sas", "line": 1, "column": 3 });
     let mut rename = position.clone();
     rename["new_name"] = json!("other_macro");
-    for result in [mcp.ok("references", position), mcp.ok("rename_edits", rename)] {
-        let outside =
-            result.as_array().unwrap().iter().filter(|item| item["file"].as_str().unwrap().contains("autocall"));
-        assert_eq!(outside.count(), 0, "{result}");
-    }
+    let result = mcp.ok("references", position);
+    let outside = result.as_array().unwrap().iter().filter(|item| item["file"].as_str().unwrap().contains("autocall"));
+    assert_eq!(outside.count(), 0, "{result}");
+    assert!(mcp.error("rename_edits", rename).contains("outside the workspace roots"));
 }
 
 #[test]

@@ -214,6 +214,9 @@ fn sas023_destinations_are_told_apart_by_id() {
     assert_eq!(at(open, "SAS023"), [(2, 1)]);
     assert_eq!(count("ods pdf(id=a) file='a.pdf';\nods pdf close;\n", "SAS023"), 1);
     assert_eq!(count("ods pdf file='a.pdf';\nods pdf(id=a) close;\n", "SAS023"), 1);
+    let options = "ods excel (id=a) file='a.xlsx' options(sheet_name='Exposure');\n";
+    assert_eq!(count(&format!("{options}ods excel (id=a) close;\n"), "SAS023"), 0);
+    assert_eq!(count(&format!("{options}ods excel close;\n"), "SAS023"), 1);
     none(
         &["ods pdf(id=a) file='a.pdf';\nods pdf(ID=A) close;\n", "ods pdf(id=a) file='a.pdf';\nods _all_ close;\n"],
         "SAS023",
@@ -503,4 +506,13 @@ fn an_embedded_program_keeps_errors_that_a_parsed_statement_separates() {
     let text = "proc ds2;\n  data _null_;\n    method a(); x = ; end;\n    method b(); dcl int y; y = 1; end;\n    method c(); z = ; end;\n  enddata;\nrun;\nquit;\n";
     let lines: Vec<u32> = syntax_at(text).iter().map(|finding| finding.1).collect();
     assert_eq!(lines, [3, 5]);
+}
+
+#[test]
+fn the_published_diagnostics_keep_an_error_after_200_warnings() {
+    let text = "data a; goto x; run;\n".repeat(250) + "proc sort data=a; run;\n";
+    let document = parse("file:///a.sas", &text);
+    let published = diagnostics(&Workspace::default(), &document);
+    assert_eq!(published.len(), 200);
+    assert!(published.iter().any(|diagnostic| diagnostic.code == Some(NumberOrString::String("SAS010".into()))));
 }

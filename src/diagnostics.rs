@@ -74,7 +74,8 @@ impl Finding {
 
 /// Returns the diagnostics of a document and of its embedded programs, as the language server publishes them.
 pub fn diagnostics(workspace: &Workspace, document: &Document) -> Vec<Diagnostic> {
-    findings(workspace, document).iter().take(LIMIT).map(Finding::diagnostic).collect()
+    let findings = findings(workspace, document);
+    crate::validate::limited(&findings).0.into_iter().map(Finding::diagnostic).collect()
 }
 
 /// Returns every finding of a document in the order of their positions. The workspace can hold the file of the

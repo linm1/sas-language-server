@@ -166,9 +166,12 @@ impl Session {
         relative.unwrap_or(path).to_string_lossy().replace('\\', "/")
     }
 
-    /// Returns a path relative to the root that contains it.
+    /// Returns a path relative to the root that contains it when that relative path leads back to it, which it does not
+    /// when an earlier root holds a file of the same relative path. Otherwise the path is absolute.
     fn below_its_root(&self, path: &Path) -> String {
         let relative = self.roots.directories().iter().find_map(|root| path.strip_prefix(root).ok());
+        let relative =
+            relative.filter(|relative| self.locate(&relative.to_string_lossy()).is_ok_and(|back| back == path));
         relative.unwrap_or(path).to_string_lossy().replace('\\', "/")
     }
 
@@ -231,11 +234,15 @@ impl Session {
             self.at_position(arguments, "textDocument/rename", json!({ "newName": new_name }))?;
         let changes: Vec<(Url, Vec<TextEdit>)> =
             edit.and_then(|edit| edit.changes).unwrap_or_default().into_iter().collect();
-        let mut files: Vec<(String, Vec<TextEdit>)> = self
-            .inside_roots(changes, |(uri, _)| uri)
-            .into_iter()
-            .map(|(uri, edits)| (self.shown(&uri), edits))
-            .collect();
+        let count = changes.len();
+        let changes = self.inside_roots(changes, |(uri, _)| uri);
+        if changes.len() < count {
+            return Err("Cannot rename: the symbol is also defined or used in files outside the workspace roots, \
+                        which the edits would leave unchanged."
+                .to_string());
+        }
+        let mut files: Vec<(String, Vec<TextEdit>)> =
+            changes.into_iter().map(|(uri, edits)| (self.shown(&uri), edits)).collect();
         files.sort_by(|left, right| left.0.cmp(&right.0));
         Ok(files
             .into_iter()

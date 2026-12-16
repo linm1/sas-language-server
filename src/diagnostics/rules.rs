@@ -686,11 +686,13 @@ fn ods_statement(document: &Document, node: Node, scan: &mut Scan) {
         match argument.kind() {
             "group" => {
                 let mut options = argument.walk();
-                id = argument
+                let found = argument
                     .named_children(&mut options)
                     .find(|option| option.child_by_field_name("name").is_some_and(|name| lower(document, name) == "id"))
                     .and_then(|option| option.child_by_field_name("value"))
                     .map(|value| lower(document, value));
+                // A later group of options without ID= keeps the ID of an earlier one.
+                id = found.or(id);
             }
             "identifier" => closes |= document.node_text(argument).eq_ignore_ascii_case("close"),
             "option" => {

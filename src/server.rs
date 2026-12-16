@@ -206,11 +206,12 @@ impl Server {
 
     /// Creates a server for the MCP mode from its workspace roots and settings. The server starts no thread and
     /// reads no file. The MCP mode reads the files of the roots and of the autocall directories into the workspace.
-    pub fn for_agent(roots: Vec<PathBuf>, settings: Settings, encoding: Encoding) -> Server {
+    /// The roots are the ones the session checked at its start, so that a root retargeted later is not trusted.
+    pub fn for_agent(roots: &Roots, settings: Settings, encoding: Encoding) -> Server {
         let mut server = Server::new(&InitializeParams::default(), encoding);
-        server.autocall = settings.autocall_directories(&roots);
-        server.workspace.roots = Roots::new(&roots);
-        server.roots = roots;
+        server.autocall = settings.autocall_directories(roots.directories());
+        server.workspace.roots = roots.clone();
+        server.roots = roots.directories().to_vec();
         server.confined = true;
         server.workspace.settings = settings;
         server

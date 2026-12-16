@@ -320,6 +320,7 @@ The hook configuration files are `.claude/settings.json`, `.codex/hooks.json`, `
 ## Limitations
 
 - An edit that keeps the size and modification time of a file, or one made through another hard link, is not seen until the stamp of the file changes.
+- To tell whether a path is inside a root, its symbolic links and junctions are resolved. A link inside a root that leads to a network share therefore contacts that share once before the path is refused. If a root folder is replaced after the server starts, its files are listed but none is read.
 - `FIRST.` and `LAST.` variables written as name literals, such as `'first.x'n`, are not checked by SAS021.
 - No macro is expanded. Code that a macro generates is not analysed, and a name that contains a macro reference is not resolved.
 - The variables of a data set are known only when a step of the workspace creates it or it is one of the built-in SASHELP data sets. Procedures other than PROC SORT and PROC SQL are not followed.

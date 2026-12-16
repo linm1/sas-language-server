@@ -1,7 +1,7 @@
 //! Runs tool calls on one language server state per position encoding.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use lsp_server::{Request, RequestId};
 use lsp_types::Url;
@@ -60,8 +60,7 @@ impl Session {
     /// Returns the state of the validator and creates it when it does not exist.
     pub(super) fn validator(&mut self) -> &mut State {
         self.validator.get_or_insert_with(|| {
-            let roots = self.roots.directories().to_vec();
-            let server = Server::for_agent(roots, self.settings.clone(), Encoding::Utf16);
+            let server = Server::for_agent(&self.roots, self.settings.clone(), Encoding::Utf16);
             State { server, documents: Documents::default() }
         })
     }
@@ -120,11 +119,14 @@ impl Session {
                 .ok_or_else(|| format!("Invalid arguments: `file` is not a file: URI of a path: {file}"))?
         } else {
             let directories = self.roots.directories();
+            // Only a path that stays below its root is looked for under the other roots, so no probe leaves them.
+            let below =
+                Path::new(file).components().all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
             match directories.first() {
                 Some(first) if Path::new(file).is_relative() => directories
                     .iter()
                     .map(|root| root.join(file))
-                    .find(|path| path.exists())
+                    .find(|path| below && path.exists())
                     .unwrap_or_else(|| first.join(file)),
                 _ => PathBuf::from(file),
             }
@@ -137,8 +139,7 @@ impl Session {
         let index = match self.states.iter().position(|(existing, _)| *existing == encoding) {
             Some(index) => index,
             None => {
-                let roots = self.roots.directories().to_vec();
-                let server = Server::for_agent(roots, self.settings.clone(), encoding);
+                let server = Server::for_agent(&self.roots, self.settings.clone(), encoding);
                 self.states.push((encoding, State { server, documents: Documents::default() }));
                 self.states.len() - 1
             }
