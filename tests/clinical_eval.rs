@@ -304,7 +304,7 @@ fn clinical_eval() {
     let report = check(&clean_root, "warning", &names)
         .unwrap_or_else(|error| panic!("`check` is not implemented or does not follow the contract: {error}"));
     let clean = findings(&report);
-    // The contract drops SAS006 in a file with a syntax error, so a misspelled macro variable there is a gap.
+    // The contract drops SAS006 in a file with a SAS001, SAS002, SAS003 or SAS008 finding, so a misspelled macro variable there is a gap.
     for seed in seeds.iter_mut().filter(|seed| seed.class == "undefined_macro_var") {
         let syntax = clean.get(&seed.file).is_some_and(|found| {
             found.iter().any(|f| matches!(f.rule.as_str(), "SAS001" | "SAS002" | "SAS003" | "SAS008"))
