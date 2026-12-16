@@ -45,7 +45,9 @@ programs, one defect each, marked `/*@class*/` on the defect line.
   counts against precision.
 - "Covered" means the accepted set of the seed is not empty. A site is a gap when the contract lets the rule skip it:
   a step holding a macro call, `%IF` or `%DO` (for `sort_without_by`, `merge_without_by`, `first_last_not_in_by` and
-  `data_do_without_end`).
+  `data_do_without_end`). For `merge_without_by` a step is not a gap when its only macro code is calls of corpus macros
+  whose bodies hold no word `by`, no `%include` and no call of a macro other than those of SAS, and whose arguments
+  hold no `&`, `%` or word `by`, because the contract does not let SAS021 and SAS022 skip such a step.
 - Mutants of files that define macros replace the file and are checked alone, so the workspace keeps one definition of
   each macro. Other mutants are siblings of their original in a copy of the study.
 - The static classes are scored in two groups. The syntax classes (`missing_semicolon`, `unbalanced_paren`,
@@ -88,6 +90,9 @@ Static: decidable from the source text. Runtime: needs the data or a SAS session
 | goto_missing_label | static | misspell each `goto`/`link` target | SAS005 |
 | data_do_without_end | static | drop each `end` of `do`/`select` | SAS002, SAS001 |
 | misspelled_function | static | misspell each function call | none |
+| identical_branches | static | replace the ELSE action of a DATA step IF-THEN/ELSE by its THEN action, when both are one statement on one line, neither is a DO group or an IF statement and neither holds `&` or `%`. Anchor at the `else` | SAS028 |
+| first_assignment_truncation | static | after the DATA statement, on its line, insert `if 0 then v = "x";` for each variable `v` that a later statement assigns a quoted constant of two or more characters, when the step has no macro code, no LENGTH= option and no LENGTH, ATTRIB, FORMAT, INFORMAT, ARRAY, RETAIN or INPUT statement naming `v`, `v` is not on the DATA statement and no constant assigned to `v` holds `&` or `%`. Anchor at each longer constant. The corpus has few such steps, so hand-written seeds add the rest | SAS029 |
+| lookalike_character | static | insert U+200B, U+2060, U+FEFF or U+202E after the first character of the first string of each step that has two or more characters, no quote, `&` or `%`, no suffix, and is not in a statement with a path, `%`, `&`, ODS or SYMPUT/SYMGET. Hand-written seeds for characters outside strings | SAS030 |
 | misspelled_variable | runtime | misspell the first name of each `keep` | none |
 | missing_input_dataset | runtime | misspell each permanent input data set | none |
 | type_mismatch | runtime | compare a character value with a number | none |

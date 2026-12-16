@@ -38,6 +38,9 @@ pub const CATALOGUE: &[(&str, bool, &[&str])] = &[
     ("goto_missing_label", true, &["SAS005"]),
     ("data_do_without_end", true, &["SAS002", "SAS001"]),
     ("misspelled_function", true, &[]),
+    ("identical_branches", true, &["SAS028"]),
+    ("first_assignment_truncation", true, &["SAS029"]),
+    ("lookalike_character", true, &["SAS030"]),
     ("misspelled_variable", false, &[]),
     ("missing_input_dataset", false, &[]),
     ("type_mismatch", false, &[]),
@@ -93,6 +96,8 @@ struct Seeder<'a> {
     /// Names of the macros of the corpus with their keyword parameters.
     macros: &'a BTreeMap<String, Vec<String>>,
     macro_names: BTreeSet<String>,
+    /// The masked body of each macro of the corpus, between its `%macro` and its `%mend`.
+    bodies: &'a BTreeMap<String, String>,
     variables: &'a BTreeSet<String>,
     seeds: Vec<Seed>,
 }
@@ -122,6 +127,49 @@ impl<'a> Seeder<'a> {
             anchor.rules.clear();
         }
         anchor
+    }
+
+    /// Like `skippable`, for SAS021 and SAS022: a macro call does not make a gap when the macro cannot write a BY
+    /// statement, as the exception of the contract for these rules says.
+    fn skippable_by(&self, class: &str, offset: usize, step: usize) -> Anchor {
+        let mut anchor = self.at(class, offset);
+        if self.source.has_macro(step, &self.macro_names) && !self.calls_without_by(step) {
+            anchor.rules.clear();
+        }
+        anchor
+    }
+
+    /// Whether the macro code of a step is only calls of corpus macros whose bodies hold no word `by`, no `%include`
+    /// and no call of another macro, with arguments that hold no `&`, `%` or word `by`.
+    fn calls_without_by(&self, step: usize) -> bool {
+        let source = self.source;
+        let body_without_by = |name: &str| {
+            self.bodies.get(name).is_some_and(|body| {
+                !words(body).iter().any(|w| w.trim_start_matches('%') == "by")
+                    && marked(body, b'%').iter().all(|(_, called)| SAS_MACRO_WORDS.contains(called))
+            })
+        };
+        source.steps[step].statements.iter().all(|&index| {
+            let statement = &source.statements[index];
+            let code = source.code_of(statement);
+            let calls: Vec<(usize, &str)> = marked(code, b'%').into_iter().filter(|(_, n)| *n != "str").collect();
+            if code.starts_with('&') || calls.iter().any(|(_, n)| !self.macro_names.contains(*n)) {
+                return false;
+            }
+            if code.starts_with('%') && calls.first().is_none_or(|(at, _)| *at != 0) {
+                return false;
+            }
+            calls.iter().all(|&(at, name)| {
+                let after = statement.start + at + 1 + name.len();
+                let arguments = if source.code[after..].starts_with('(') {
+                    let close = source.code[after..].find(')').map_or(statement.semicolon, |i| after + i);
+                    source.text[after..close].to_ascii_lowercase()
+                } else {
+                    String::new()
+                };
+                body_without_by(name) && !arguments.contains(['&', '%']) && !words(&arguments).contains(&"by")
+            })
+        })
     }
 
     fn one(&mut self, class: &str, edit: Edit, offset: usize) {
@@ -284,14 +332,127 @@ impl<'a> Seeder<'a> {
             let firsts: Vec<Anchor> = uses.iter().map(|&at| self.skippable("first_last_not_in_by", at, step)).collect();
             let edits = vec![blank_statement(source, by)];
             if let Some(merge) = merge {
-                let mut anchors = vec![self.skippable("merge_without_by", merge.start, step)];
-                anchors.extend(firsts);
+                let mut anchors = vec![self.skippable_by("merge_without_by", merge.start, number)];
+                anchors.extend(uses.iter().map(|&at| self.skippable_by("first_last_not_in_by", at, number)));
                 self.add("merge_without_by", edits, anchors);
             } else if !firsts.is_empty() {
                 self.add("first_last_not_in_by", edits, firsts);
             }
         }
         self.data_blocks(number, statements);
+        self.truncations(number, statements);
+    }
+
+    /// An ELSE action replaced by the action of its IF-THEN statement, when both are one statement on one line.
+    fn identical_branches(&mut self) {
+        let source = self.source;
+        for pair in source.statements.windows(2) {
+            let (this, next) = (&pair[0], &pair[1]);
+            let code = source.code_of(this);
+            let found = words(code);
+            if self.step_name(this) != "data"
+                || source.first_word(this) != "if"
+                || source.first_word(next) != "else"
+                || found.iter().filter(|w| **w == "then").count() != 1
+                || code.contains(['&', '%'])
+                || source.code_of(next).contains(['&', '%'])
+            {
+                continue;
+            }
+            let then = code.find(" then").expect("the statement has THEN") + " then".len();
+            let action = source.text[this.start + then..this.semicolon].trim();
+            let else_action = source.text[next.start + "else".len()..next.semicolon].trim();
+            let first = |action: &str| words(&action.to_ascii_lowercase()).first().map(|w| w.to_string());
+            let compound = |action: &str| matches!(first(action).as_deref(), None | Some("do" | "if"));
+            if compound(action) || compound(else_action) || action.contains('\n') || else_action.contains('\n') {
+                continue;
+            }
+            if action == else_action {
+                continue;
+            }
+            let edit = (next.start + "else".len(), next.semicolon, format!(" {action}"));
+            self.one("identical_branches", edit, next.start);
+        }
+    }
+
+    /// A first assignment of a one-character constant to a variable, inserted on the line of the DATA statement before
+    /// every statement that reads data, when a later statement assigns a longer constant to the variable.
+    fn truncations(&mut self, number: usize, statements: &[&Statement]) {
+        let source = self.source;
+        let header = statements[0];
+        let last = statements.last().expect("a step has statements");
+        let code = &source.code[header.start..last.semicolon];
+        if source.has_macro(number, &self.macro_names)
+            || code.contains(['&', '%'])
+            || code.replace(' ', "").contains("length=")
+        {
+            return;
+        }
+        // The assignments of a quoted constant without suffix, by variable: the offset of the quote and the length.
+        // The length is `None` when the constant holds macro text, which resolves to text of unknown length.
+        let mut constants: BTreeMap<&str, Vec<(usize, Option<usize>)>> = BTreeMap::new();
+        for statement in &statements[1..] {
+            for &(open, close) in source.strings.iter().filter(|s| s.0 > statement.start && s.0 < statement.semicolon) {
+                let before = source.code[statement.start..open].trim_end();
+                let Some(target) = before.strip_suffix('=').map(str::trim_end) else { continue };
+                let name = target.bytes().rev().take_while(|&b| is_name(b)).count();
+                let rest = target[..target.len() - name].trim_end();
+                let assigned = rest.is_empty() || rest.ends_with(" then") || rest.ends_with("else") || rest == "then";
+                if name == 0 || !assigned || !source.code[close + 1..statement.semicolon].trim().is_empty() {
+                    continue;
+                }
+                let macro_text = source.text[open..close].contains(['&', '%']);
+                let quote = &source.text[open..open + 1];
+                let length = source.text[open + 1..close].replace(&quote.repeat(2), quote).chars().count();
+                let length = (!macro_text).then_some(length);
+                constants.entry(&target[target.len() - name..]).or_default().push((open, length));
+            }
+        }
+        let declared = |variable: &str| {
+            words(source.code_of(header)).contains(&variable)
+                || statements.iter().any(|s| {
+                    let found = words(source.code_of(s));
+                    let declaring = ["length", "attrib", "format", "informat", "array", "retain", "input"];
+                    found.first().is_some_and(|first| declaring.contains(first)) && found.contains(&variable)
+                })
+        };
+        for (variable, assignments) in constants {
+            let longer: Vec<usize> = assignments.iter().filter(|a| a.1.is_some_and(|n| n > 1)).map(|a| a.0).collect();
+            if longer.is_empty() || declared(variable) || assignments.iter().any(|a| a.1.is_none()) {
+                continue;
+            }
+            let first = format!(" if 0 then {variable} = \"x\";");
+            let anchors = longer.iter().map(|&at| self.at("first_assignment_truncation", at)).collect();
+            self.add("first_assignment_truncation", vec![insert(header.semicolon + 1, &first)], anchors);
+        }
+    }
+
+    /// A zero-width character or a direction control after the first character of the first string of each step that
+    /// is not a path, a name or macro text.
+    fn lookalike_characters(&mut self) {
+        let source = self.source;
+        let characters = ['\u{200B}', '\u{2060}', '\u{FEFF}', '\u{202E}'];
+        let mut done = BTreeSet::new();
+        for &(open, close) in &source.strings {
+            let Some(statement) = source.statements.iter().find(|s| s.start <= open && open < s.semicolon) else {
+                continue;
+            };
+            let Some(step) = statement.step else { continue };
+            let content = &source.text[open + 1..close];
+            let code = source.code_of(statement);
+            let excluded = ["%", "&", "file", "libname", "include", "ods", "symput", "symget"];
+            if done.contains(&step)
+                || content.len() < 2
+                || content.contains(['"', '\'', '&', '%'])
+                || source.code.as_bytes().get(close + 1).is_some_and(|&b| is_name(b))
+                || excluded.iter().any(|word| code.contains(word))
+            {
+                continue;
+            }
+            done.insert(step);
+            let character = characters[self.seeds.len() % characters.len()];
+            self.one("lookalike_character", insert(open + 2, &character.to_string()), open);
+        }
     }
 
     /// `do` and `select` with their `end`.
@@ -614,6 +775,33 @@ fn macro_definitions(sources: &[Source]) -> BTreeMap<String, Vec<String>> {
     macros
 }
 
+/// The masked body of each macro of the corpus.
+fn macro_bodies(sources: &[Source]) -> BTreeMap<String, String> {
+    let mut bodies = BTreeMap::new();
+    for source in sources {
+        let mut open = Vec::new();
+        for statement in &source.statements {
+            match source.first_word(statement) {
+                "%macro" => open.push((words(source.code_of(statement))[1], statement.semicolon + 1)),
+                "%mend" => {
+                    let (name, from) = open.pop().expect("every %mend of the corpus has its %macro");
+                    bodies.insert(name.to_string(), source.code[from..statement.start].to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+    bodies
+}
+
+/// The macro functions and statements of SAS that a macro body may use without calling another macro.
+const SAS_MACRO_WORDS: &[&str] = &[
+    "if", "then", "else", "do", "to", "while", "until", "end", "let", "put", "global", "local", "length", "str",
+    "nrstr", "quote", "nrquote", "bquote", "nrbquote", "superq", "unquote", "eval", "sysevalf", "sysfunc", "qsysfunc",
+    "scan", "qscan", "substr", "qsubstr", "upcase", "qupcase", "lowcase", "qlowcase", "index", "symexist", "symglobl",
+    "symlocal", "sysget", "return", "abort", "goto", "cmpres", "left", "trim", "verify", "datatyp",
+];
+
 /// The macro variables that the source text of the corpus defines, plus the automatic ones it uses.
 fn macro_variables(sources: &[Source], macros: &BTreeMap<String, Vec<String>>) -> BTreeSet<String> {
     let mut variables: BTreeSet<String> = macros.values().flatten().cloned().collect();
@@ -648,12 +836,14 @@ fn macro_variables(sources: &[Source], macros: &BTreeMap<String, Vec<String>>) -
 pub fn mutants(sources: &[Source]) -> Vec<Seed> {
     let macros = macro_definitions(sources);
     let variables = macro_variables(sources, &macros);
+    let bodies = macro_bodies(sources);
     let mut seeds = Vec::new();
     for source in sources {
         let mut seeder = Seeder {
             source,
             macros: &macros,
             macro_names: macros.keys().cloned().collect(),
+            bodies: &bodies,
             variables: &variables,
             seeds: Vec::new(),
         };
@@ -666,6 +856,8 @@ pub fn mutants(sources: &[Source]) -> Vec<Seed> {
         seeder.ods_and_include();
         seeder.macro_references();
         seeder.labels_and_functions();
+        seeder.identical_branches();
+        seeder.lookalike_characters();
         seeder.runtime();
         seeds.append(&mut seeder.seeds);
     }
