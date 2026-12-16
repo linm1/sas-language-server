@@ -71,7 +71,7 @@ fn sas028_compares_letters_outside_quotes_without_case() {
 #[test]
 fn sas028_ignores_comments_and_runs_of_white_space() {
     let comment = "data a;\n  if t then x = /* one */ 1; else x = 1;\nrun;\n";
-    assert_eq!(ranges(comment, "SAS028", Encoding::Utf16), [(1, 27, 31)]);
+    assert_eq!(ranges(comment, "SAS028", Encoding::Utf16), [(1, 29, 33)]);
     let spaces = "data a;\n  if t then x  =   1; else x = 1;\nrun;\n";
     assert_eq!(ranges(spaces, "SAS028", Encoding::Utf16), [(1, 22, 26)]);
     let lines = "data a;\n  if t then\n    x = 1;\n  else\n    x = 1;\nrun;\n";

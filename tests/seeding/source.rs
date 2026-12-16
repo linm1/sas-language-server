@@ -111,13 +111,17 @@ impl Source {
         }
     }
 
-    /// Whether the step holds a macro call, `%IF` or `%DO`, which the contract lets a rule skip.
+    /// Whether the step holds a macro call statement, `%IF` or `%DO`, which the contract lets a rule skip.
     pub fn has_macro(&self, step: usize, macros: &BTreeSet<String>) -> bool {
-        self.steps[step].statements.iter().any(|&i| {
-            marked(self.code_of(&self.statements[i]), b'%')
-                .iter()
-                .any(|(_, name)| *name == "if" || *name == "do" || macros.contains(*name))
-        })
+        self.steps[step].statements.iter().any(|&i| self.is_macro_code(&self.statements[i], macros))
+    }
+
+    /// Whether a statement holds `%IF` or `%DO`, or is a call of a corpus macro. A call inside an expression, such as
+    /// `x = %m(a);`, is not a macro call statement.
+    pub fn is_macro_code(&self, statement: &Statement, macros: &BTreeSet<String>) -> bool {
+        let code = self.code_of(statement);
+        let called = marked(code, b'%').first().is_some_and(|(at, name)| *at == 0 && macros.contains(*name));
+        called || marked(code, b'%').iter().any(|(_, name)| *name == "if" || *name == "do")
     }
 }
 

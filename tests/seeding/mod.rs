@@ -139,8 +139,9 @@ impl<'a> Seeder<'a> {
         anchor
     }
 
-    /// Whether the macro code of a step is only calls of corpus macros whose bodies hold no word `by`, no `%include`
-    /// and no call of another macro, with arguments that hold no `&`, `%` or word `by`.
+    /// Whether the macro code of a step is only call statements of corpus macros whose bodies hold no word `by`, no
+    /// `%include` and no call of another macro, with arguments that hold no `&`, `%` or word `by`. A call inside an
+    /// expression is not macro code.
     fn calls_without_by(&self, step: usize) -> bool {
         let source = self.source;
         let body_without_by = |name: &str| {
@@ -152,23 +153,31 @@ impl<'a> Seeder<'a> {
         source.steps[step].statements.iter().all(|&index| {
             let statement = &source.statements[index];
             let code = source.code_of(statement);
-            let calls: Vec<(usize, &str)> = marked(code, b'%').into_iter().filter(|(_, n)| *n != "str").collect();
-            if code.starts_with('&') || calls.iter().any(|(_, n)| !self.macro_names.contains(*n)) {
+            if code.starts_with('&') || marked(code, b'%').iter().any(|(_, n)| matches!(*n, "if" | "do" | "include")) {
                 return false;
             }
-            if code.starts_with('%') && calls.first().is_none_or(|(at, _)| *at != 0) {
-                return false;
+            if !code.starts_with('%') {
+                return true;
             }
-            calls.iter().all(|&(at, name)| {
-                let after = statement.start + at + 1 + name.len();
-                let arguments = if source.code[after..].starts_with('(') {
-                    let close = source.code[after..].find(')').map_or(statement.semicolon, |i| after + i);
-                    source.text[after..close].to_ascii_lowercase()
-                } else {
-                    String::new()
-                };
-                body_without_by(name) && !arguments.contains(['&', '%']) && !words(&arguments).contains(&"by")
-            })
+            let Some(&(_, name)) = marked(code, b'%').first() else { return false };
+            let after = statement.start + 1 + name.len();
+            let mut depth = 0;
+            let close = source.code[after..statement.semicolon]
+                .bytes()
+                .position(|byte| {
+                    depth += match byte {
+                        b'(' => 1,
+                        b')' => -1,
+                        _ => 0,
+                    };
+                    depth == 0
+                })
+                .map_or(after, |i| after + i);
+            let arguments = source.text[after..close].to_ascii_lowercase();
+            self.macro_names.contains(name)
+                && body_without_by(name)
+                && !arguments.contains(['&', '%'])
+                && !words(&arguments).contains(&"by")
         })
     }
 
@@ -398,7 +407,8 @@ impl<'a> Seeder<'a> {
                 let name = target.bytes().rev().take_while(|&b| is_name(b)).count();
                 let rest = target[..target.len() - name].trim_end();
                 let assigned = rest.is_empty() || rest.ends_with(" then") || rest.ends_with("else") || rest == "then";
-                if name == 0 || !assigned || !source.code[close + 1..statement.semicolon].trim().is_empty() {
+                let ascii = source.text[open..close].is_ascii();
+                if name == 0 || !assigned || !ascii || !source.code[close + 1..statement.semicolon].trim().is_empty() {
                     continue;
                 }
                 let macro_text = source.text[open..open + 1] == *"\"" && source.text[open..close].contains(['&', '%']);
@@ -442,7 +452,7 @@ impl<'a> Seeder<'a> {
             let code = source.code_of(statement);
             let excluded = ["%", "&", "file", "libname", "include", "ods", "symput", "symget"];
             if done.contains(&step)
-                || content.len() < 2
+                || content.chars().count() < 2
                 || content.contains(['"', '\'', '&', '%'])
                 || source.code.as_bytes().get(close + 1).is_some_and(|&b| is_name(b))
                 || excluded.iter().any(|word| code.contains(word))
@@ -451,7 +461,8 @@ impl<'a> Seeder<'a> {
             }
             done.insert(step);
             let character = characters[self.seeds.len() % characters.len()];
-            self.one("lookalike_character", insert(open + 2, &character.to_string()), open);
+            let after_first = open + 1 + content.chars().next().map_or(0, char::len_utf8);
+            self.one("lookalike_character", insert(after_first, &character.to_string()), open);
         }
     }
 
@@ -515,11 +526,7 @@ impl<'a> Seeder<'a> {
                 let mut joined = source.statements[last + 1..]
                     .iter()
                     .take_while(|s| !matches!(source.first_word(s), "data" | "proc" | "%macro" | "%mend"));
-                if joined.any(|s| {
-                    marked(source.code_of(s), b'%')
-                        .iter()
-                        .any(|(_, name)| *name == "if" || *name == "do" || self.macro_names.contains(*name))
-                }) {
+                if joined.any(|s| source.is_macro_code(s, &self.macro_names)) {
                     anchor.rules.clear();
                 }
                 self.add("missing_run_before_use", vec![blank_statement(source, run)], vec![anchor]);
@@ -794,12 +801,95 @@ fn macro_bodies(sources: &[Source]) -> BTreeMap<String, String> {
     bodies
 }
 
-/// The macro functions and statements of SAS that a macro body may use without calling another macro.
+/// The macro functions, autocall macros and macro statements of the SAS 9.4 Macro Language Reference, and the keywords
+/// of `%IF` and `%DO`. A body may use them without calling another macro. `%by` is left out, because it holds the word
+/// `by`, and `%include` is left out, because it is not a macro statement.
 const SAS_MACRO_WORDS: &[&str] = &[
-    "if", "then", "else", "do", "to", "while", "until", "end", "let", "put", "global", "local", "length", "str",
-    "nrstr", "quote", "nrquote", "bquote", "nrbquote", "superq", "unquote", "eval", "sysevalf", "sysfunc", "qsysfunc",
-    "scan", "qscan", "substr", "qsubstr", "upcase", "qupcase", "lowcase", "qlowcase", "index", "symexist", "symglobl",
-    "symlocal", "sysget", "return", "abort", "goto", "cmpres", "left", "trim", "verify", "datatyp",
+    // Macro functions.
+    "bquote",
+    "nrbquote",
+    "eval",
+    "index",
+    "length",
+    "quote",
+    "nrquote",
+    "scan",
+    "qscan",
+    "str",
+    "nrstr",
+    "substr",
+    "qsubstr",
+    "superq",
+    "symexist",
+    "symglobl",
+    "symlocal",
+    "sysevalf",
+    "sysfunc",
+    "qsysfunc",
+    "sysget",
+    "sysmacexec",
+    "sysmacexist",
+    "sysmexecdepth",
+    "sysmexecname",
+    "sysprod",
+    "unquote",
+    "upcase",
+    "qupcase",
+    "kindex",
+    "klength",
+    "kscan",
+    "qkscan",
+    "ksubstr",
+    "qksubstr",
+    "kupcase",
+    "qkupcase",
+    // Autocall macros supplied with SAS.
+    "cmpres",
+    "qcmpres",
+    "compstor",
+    "datatyp",
+    "left",
+    "qleft",
+    "lowcase",
+    "qlowcase",
+    "trim",
+    "qtrim",
+    "verify",
+    "kverify",
+    "kcmpres",
+    "qkcmpres",
+    "kleft",
+    "qkleft",
+    "klowcase",
+    "qklowcase",
+    "ktrim",
+    "qktrim",
+    // Macro statements and the keywords of %IF and %DO.
+    "abort",
+    "copy",
+    "display",
+    "do",
+    "to",
+    "while",
+    "until",
+    "end",
+    "global",
+    "goto",
+    "if",
+    "then",
+    "else",
+    "input",
+    "let",
+    "local",
+    "put",
+    "return",
+    "symdel",
+    "syscall",
+    "sysexec",
+    "syslput",
+    "sysmacdelete",
+    "sysrput",
+    "window",
 ];
 
 /// The macro variables that the source text of the corpus defines, plus the automatic ones it uses.
