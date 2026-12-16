@@ -507,3 +507,9 @@ fn sas022_counts_a_macro_call_in_a_double_quoted_string_of_the_body() {
     none_in(&[&m_dt_with("x = \"%other\";")], &[MERGE], "SAS022");
     assert_eq!(spans(&found_in(&[&m_dt_with("x = '%other';")], MERGE, "SAS022")), [(2, 3, 2, 8)]);
 }
+
+#[test]
+fn sas022_treats_a_percent_sign_before_a_quotation_mark_as_able_to_write_by() {
+    none_in(&[&m_dt_with("x = 'a%''';")], &[MERGE], "SAS022");
+    none_in(&[&m_dt_with("label &dt = \"50%\";\n  by usubjid;")], &[MERGE], "SAS022");
+}
