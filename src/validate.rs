@@ -102,28 +102,42 @@ pub fn summary<'a>(findings: impl IntoIterator<Item = &'a Finding>) -> Value {
 }
 
 /// Indexes the files that can answer the questions of a check. A file that cannot hold a definition of a name that is
-/// asked for is read and not parsed.
+/// asked for is read and not parsed. The data sets that an asked data set is made from are asked in turn.
 pub fn index_answers(workspace: &mut Workspace, files: &[PathBuf], questions: &Questions) {
-    if questions.is_empty() {
-        return;
+    let mut asked = questions.tables.clone();
+    let mut questions = questions.clone();
+    while !questions.is_empty() {
+        let encoding = workspace.encoding;
+        let roots = &workspace.roots;
+        let autocall = real_folders(&workspace.settings.autocall_directories(roots.directories()));
+        let indexed = &workspace.indexed;
+        let found = parallel(files, |path| {
+            if Url::from_file_path(path).is_ok_and(|uri| indexed.contains_key(&uri)) {
+                return None;
+            }
+            let (bytes, inside) = read_source(path, roots, &autocall)?;
+            if !could_answer(&String::from_utf8_lossy(&bytes), &questions) {
+                return None;
+            }
+            source_symbols(path, &bytes, inside, encoding)
+        });
+        workspace.indexed.extend(found.into_iter().flatten());
+        let sources = workspace
+            .indexed
+            .values()
+            .flat_map(|file| file.tables.iter())
+            .filter(|table| questions.tables.contains(&table.name))
+            .flat_map(|table| table.sources.iter().map(|source| source.name.clone()));
+        let tables: HashSet<String> = sources.filter(|name| !asked.contains(name)).collect();
+        asked.extend(tables.iter().cloned());
+        questions = Questions { tables, ..Questions::default() };
     }
-    let encoding = workspace.encoding;
-    let roots = &workspace.roots;
-    let autocall = real_folders(&workspace.settings.autocall_directories(roots.directories()));
-    let found = parallel(files, |path| {
-        let (bytes, inside) = read_source(path, roots, &autocall)?;
-        if !could_answer(&String::from_utf8_lossy(&bytes), questions) {
-            return None;
-        }
-        source_symbols(path, &bytes, inside, encoding)
-    });
-    workspace.indexed.extend(found.into_iter().flatten());
 }
 
 /// Returns true when a text can define one of the names that are asked for.
 ///
-/// A definition writes the name without `&` or `%` directly before it. A macro is defined by `%macro`, and a numbered
-/// range such as `into :v1-:v3` defines `v2` without writing it.
+/// A definition writes the name without `&` or `%` directly before it. A macro is defined by `%macro`, a numbered
+/// range such as `into :v1-:v3` defines `v2` without writing it, and a data set is written with its member name.
 fn could_answer(text: &str, questions: &Questions) -> bool {
     let text = text.to_ascii_lowercase();
     let prefix = |name: &str| {
@@ -136,6 +150,8 @@ fn could_answer(text: &str, questions: &Questions) -> bool {
         HashSet::new()
     };
     let defines_macros = text.contains("%macro");
+    let members: HashSet<&str> =
+        questions.tables.iter().filter_map(|table| table.split_once('.')).map(|(_, member)| member).collect();
     let is_name = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
     let bytes = text.as_bytes();
     let mut start = 0;
@@ -150,6 +166,7 @@ fn could_answer(text: &str, questions: &Questions) -> bool {
         if !reference
             && (questions.variables.contains(name)
                 || defines_macros && questions.macros.contains(name)
+                || members.contains(name)
                 || !numbered.is_empty() && prefix(name).is_some_and(|prefix| numbered.contains(&prefix)))
         {
             return true;
@@ -169,6 +186,7 @@ mod tests {
         let ask = |variable: &str, name: &str| Questions {
             variables: [variable.to_string()].into_iter().filter(|name| !name.is_empty()).collect(),
             macros: [name.to_string()].into_iter().filter(|name| !name.is_empty()).collect(),
+            ..Questions::default()
         };
         for text in [
             "%LET Study = 1;",

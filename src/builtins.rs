@@ -1030,6 +1030,18 @@ pub fn macro_function(name: &str) -> Option<&'static Callable> {
     MACRO_FUNCTIONS.iter().find(|function| function.name.eq_ignore_ascii_case(name))
 }
 
+/// Returns true for the functions and statements of the macro language, such as `sysfunc` and `put`, from a name
+/// without its `%`.
+pub fn is_macro_keyword(name: &str) -> bool {
+    let name = format!("%{name}");
+    macro_function(&name).is_some() || keyword(MACRO_STATEMENTS, &name).is_some()
+}
+
+/// Returns true for the macros that SAS supplies, from a lower-case name without its `%`.
+pub fn is_sas_macro(name: &str) -> bool {
+    is_macro_keyword(name) || AUTOCALL_MACROS.contains(&name)
+}
+
 /// Returns the keyword with a name in a list, ignoring letter case.
 pub fn keyword(list: &'static [Keyword], name: &str) -> Option<&'static Keyword> {
     list.iter().find(|keyword| keyword.name.eq_ignore_ascii_case(name))

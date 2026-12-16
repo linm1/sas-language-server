@@ -153,6 +153,9 @@ pub struct MacroSignature {
     pub parameters: Vec<String>,
     /// True when the definition has the option `/ PARMBUFF`, with which it accepts any argument.
     pub parmbuff: bool,
+    /// True when the body, outside comments and quoted strings, holds the word `by`, a `%INCLUDE` or a call of a macro
+    /// that SAS does not supply, so that a call can write a BY statement.
+    pub can_write_by: bool,
 }
 
 /// The names that are local to an enclosing macro definition.
@@ -410,6 +413,7 @@ impl Extractor<'_> {
                     .map(|name| self.document.node_text(name).to_ascii_lowercase())
                     .collect(),
                 parmbuff,
+                can_write_by: can_write_by(&self.document.text[body_range(node)]),
             });
             let signature = match node.child_by_field_name("parameters") {
                 Some(list) => format!("%{}{}", self.document.node_text(name), collapse(self.document.node_text(list))),
@@ -676,6 +680,74 @@ fn collect_locals(node: Node, document: &Document, locals: &mut HashSet<String>)
         }
         collect_locals(child, document, locals);
     }
+}
+
+/// Returns the bytes of the body of a macro definition, between the `;` of the %MACRO statement and `%MEND`.
+fn body_range(definition: Node) -> std::ops::Range<usize> {
+    let mut cursor = definition.walk();
+    let children: Vec<Node> = definition.children(&mut cursor).collect();
+    let start = children.iter().find(|child| child.kind() == ";").map_or(definition.start_byte(), Node::end_byte);
+    let end = children
+        .iter()
+        .rev()
+        .find(|child| child.kind().eq_ignore_ascii_case("%mend"))
+        .map_or(definition.end_byte(), Node::start_byte);
+    start..end.max(start)
+}
+
+/// Returns true when a text holds a word, a run of letters, digits and underscores, equal to a lower-case word
+/// without letter case.
+pub fn has_word(text: &str, word: &str) -> bool {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|part| part.eq_ignore_ascii_case(word))
+}
+
+/// Returns true when the body of a macro, outside comments and quoted strings, holds the word `by`, a `%INCLUDE` or a
+/// call of a macro that SAS does not supply.
+// shortcut: a quotation mark in macro text such as `%put Don't;` starts a string up to the next one, which can hide a
+// later `by`. Read the macro quoting functions when that happens in real programs.
+fn can_write_by(body: &str) -> bool {
+    let bytes = body.as_bytes();
+    let find = |from: usize, what: &str| body[from..].find(what).map_or(body.len(), |index| from + index);
+    let is_name = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let mut statement_start = true;
+    let mut at = 0;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        let next = bytes.get(at + 1).copied();
+        if byte.is_ascii_whitespace() {
+            at += 1;
+        } else if byte == b'/' && next == Some(b'*') {
+            at = (find(at + 2, "*/") + 2).min(body.len());
+        } else if byte == b'%' && next == Some(b'*') || statement_start && byte == b'*' {
+            at = (find(at, ";") + 1).min(body.len());
+        } else if byte == b'\'' || byte == b'"' {
+            at += 1;
+            while at < bytes.len() {
+                if bytes[at] == byte && bytes.get(at + 1) == Some(&byte) {
+                    at += 2;
+                } else if bytes[at] == byte {
+                    at += 1;
+                    break;
+                } else {
+                    at += 1;
+                }
+            }
+            statement_start = false;
+        } else if is_name(byte) {
+            let end = at + bytes[at..].iter().take_while(|byte| is_name(**byte)).count();
+            let word = body[at..end].to_ascii_lowercase();
+            let called = at > 0 && bytes[at - 1] == b'%';
+            if word == "by" || called && (word == "inc" || word == "include" || !crate::builtins::is_sas_macro(&word)) {
+                return true;
+            }
+            at = end;
+            statement_start = false;
+        } else {
+            statement_start = byte == b';';
+            at += body[at..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    false
 }
 
 /// Returns the format name of a format token, such as `$sex` for `$sex.` and `best` for `best12.`.

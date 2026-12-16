@@ -97,6 +97,7 @@ pub fn findings(workspace: &Workspace, document: &Document) -> Vec<Finding> {
     if let Some(program) = program {
         rules::check(workspace, document, &mut found);
         let errors = program.recover(document, errors, &found);
+        rules::lookalike_characters(document, &program.characters, &mut found);
         // A %MACRO without %MEND makes the statements of its body look like open code.
         let unclosed = errors.iter().any(|finding| finding.rule == "SAS003");
         found.retain(|finding| !(unclosed && matches!(finding.rule, "SAS011" | "SAS012")));
