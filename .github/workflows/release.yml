@@ -152,8 +152,11 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # A job is skipped when a job that it needs through another job was skipped, so publish repeats the condition of
+  # build. A failed build row still stops it.
   publish:
     needs: build
+    if: ${{ !cancelled() && !failure() }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
