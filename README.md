@@ -1,16 +1,14 @@
 # sas-language-server
 
-A language server for SAS, DS2 and CASL. It parses files with the SAS, DS2 and CASL grammars of [tree-sitter-sas](https://github.com/ThomasThelen/tree-sitter-sas-lang) and speaks the Language Server Protocol on standard input and output. With `--mcp` it speaks the Model Context Protocol instead and offers the same features as tools to coding agents, as described in [Agent mode](#agent-mode).
+A language server for SAS, DS2 and CASL. It parses files with the SAS, DS2 and CASL grammars of [tree-sitter-sas-lang](https://crates.io/crates/tree-sitter-sas-lang) and speaks the Language Server Protocol on standard input and output. With `--mcp` it speaks the Model Context Protocol instead and offers the same features as tools to coding agents, as described in [Agent mode](#agent-mode).
 
 ## Building and installing
 
-The server needs a Rust toolchain. The parsers are compiled from `src/parser.c` of the three grammars, so no tree-sitter CLI is needed.
+The server needs Rust 1.90, which `rust-toolchain.toml` pins, so rustup installs it at the first `cargo` command in this folder. The grammar crates `tree-sitter-sas-lang`, `tree-sitter-ds2` and `tree-sitter-casl` come from crates.io, and their parsers are compiled from `src/parser.c`, so no tree-sitter CLI and no other repository is needed.
 
-The grammar crates are path dependencies on `../tree-sitter-sas`, so the [tree-sitter-sas](https://github.com/ThomasThelen/tree-sitter-sas-lang) repository is checked out next to this one. The corpus tests parse the probe programs and the external corpus of that repository. `cargo xtask fetch` in tree-sitter-sas checks out the external corpus, and `TREE_SITTER_SAS_DIR` names another location of the repository.
+The grammar tests read the probe programs in `tests/fixtures/grammar/probes`, which are committed. They also read the external corpus in `tests/fixtures/grammar/external` when it exists. The corpus is not committed. It is 8 public repositories at the pinned commits of `tests/fixtures/grammar/sources.txt`, which `tests/fixtures/grammar/README.md` shows how to check out, and which the server job of `.github/workflows/ci.yml` checks out. `tests/incremental.rs` asserts more than 100 compared edits with the corpus and more than 20 with the probe programs alone. `TREE_SITTER_SAS_DIR` names a tree-sitter-sas repository whose `test/fixtures` replaces `tests/fixtures/grammar`.
 
 ```sh
-git clone https://github.com/ThomasThelen/tree-sitter-sas-lang ../tree-sitter-sas
-(cd ../tree-sitter-sas && cargo xtask fetch)
 cargo build --release              # target/release/sas-language-server
 cargo install --path .             # installs sas-language-server into ~/.cargo/bin
 cargo test
@@ -309,8 +307,9 @@ The hook configuration files are `.claude/settings.json`, `.codex/hooks.json`, `
 | `src/builtins.rs` | names and descriptions of built-in functions, CALL routines, procedures, statements, macro language elements, automatic macro variables and formats |
 | `tests/protocol.rs` | a session of requests on an in-memory connection |
 | `tests/check_cli.rs` | the `check` command and the hook input of each agent |
-| `tests/corpus.rs` | every feature at many positions of the probe programs and the external corpus, with UTF-8 and UTF-16 positions |
+| `tests/corpus.rs` | every feature at many positions of the probe programs and, when it is checked out, the external corpus, with UTF-8 and UTF-16 positions |
 | `tests/incremental.rs` | random edits through incremental parsing, compared with fresh parses |
+| `tests/fixtures/grammar/` | the probe programs of the grammar tests, the pinned commits of the external corpus and the folder that the corpus is checked out into |
 | `tests/mcp_parity.rs` | every tool in both encodings, compared with the response of the language server to the same request |
 | `tests/mcp_behaviour.rs` | the command line, the MCP messages, the errors, the cross-file results and the reading of files that change on disk |
 | `.mcp.json`, `.codex/config.toml`, `.agents/mcp_config.json` | the MCP server for Claude Code, Codex CLI and Antigravity |

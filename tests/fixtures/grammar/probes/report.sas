@@ -1,0 +1,1 @@
+proc report data=a nowd; column name age,(mean max) bmi; define name / group "Name"; define bmi / computed format=8.1; compute bmi; bmi = w / h**2; endcomp; break after name / summarize; rbreak after / summarize; run;

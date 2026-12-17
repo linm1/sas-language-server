@@ -1,6 +1,7 @@
 //! Compares the findings of `validate_sas` in a running MCP server and of `check`, which index as little as they can,
-//! with the findings against a fresh index of every file of the workspace. The workspaces are the fixtures of
-//! tree-sitter-sas, which `TREE_SITTER_SAS_DIR` can locate, and a workspace whose files change between calls.
+//! with the findings against a fresh index of every file of the workspace. The workspaces are the grammar fixtures in
+//! `tests/fixtures/grammar`, or `test/fixtures` of the tree-sitter-sas repository that `TREE_SITTER_SAS_DIR` names,
+//! and a workspace whose files change between calls.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -104,10 +105,10 @@ fn check(root: &Path, file: &str, include_info: bool) -> Value {
 
 #[test]
 fn agrees_with_a_full_index_on_every_fixture() {
-    let repository = std::env::var_os("TREE_SITTER_SAS_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../tree-sitter-sas"));
-    let root = std::path::absolute(repository.join("test/fixtures")).unwrap();
+    let fixtures = std::env::var_os("TREE_SITTER_SAS_DIR")
+        .map(|repository| PathBuf::from(repository).join("test/fixtures"))
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/grammar"));
+    let root = std::path::absolute(fixtures).unwrap();
     let files = source_files(&root, true);
     assert!(!files.is_empty(), "no files below {}", root.display());
     let expected = full(&root, &files);

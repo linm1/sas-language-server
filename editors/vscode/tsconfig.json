@@ -3,6 +3,7 @@
     "module": "commonjs",
     "target": "es2022",
     "lib": ["es2022"],
+    "types": ["node", "mocha", "vscode"],
     "outDir": "out",
     "rootDir": "src",
     "strict": true,

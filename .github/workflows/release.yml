@@ -5,12 +5,8 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
-# The server depends on the grammar crates through the path ../tree-sitter-sas, so both repositories are checked out
-# next to each other.
-defaults:
-  run:
-    working-directory: sas-language-server
-
+# The grammar crates come from crates.io, so one checkout of this repository is enough. The Rust toolchain is the
+# version that rust-toolchain.toml pins.
 jobs:
   build:
     strategy:
@@ -25,16 +21,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          path: sas-language-server
 
-      - uses: actions/checkout@v4
-        with:
-          repository: ThomasThelen/tree-sitter-sas-lang
-          ref: main
-          path: tree-sitter-sas
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.90.0
         with:
           targets: ${{ matrix.target }}
 
@@ -60,7 +48,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: server-${{ matrix.target }}
-          path: sas-language-server/dist/*
+          path: dist/*
 
   release:
     needs: build

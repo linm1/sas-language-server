@@ -1,0 +1,1 @@
+proc sql; create table t as select a, case when b>1 then "x" else "y" end as c length=8, sum(c) as s from t1 as x left join t2 y on x.id=y.id group by 1 having s > (select avg(s) from t3) order by 2 desc; quit;

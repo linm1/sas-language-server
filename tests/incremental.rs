@@ -1,5 +1,6 @@
-//! Applies random edits to the probe programs and the external corpus through incremental parsing and checks that
-//! every tree equals the tree of a fresh parse of the same text, with UTF-8 and UTF-16 positions.
+//! Applies random edits to the probe programs and, when it is checked out, the external corpus through incremental
+//! parsing and checks that every tree equals the tree of a fresh parse of the same text, with UTF-8 and UTF-16
+//! positions.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -173,17 +174,18 @@ fn incremental_trees_equal_fresh_trees() {
             panic!("undoing the edits of {} ({encoding:?}) gives a different tree: {found}", path.display());
         }
     }
-    assert!(compared > 100, "only {compared} edits kept the tree free of errors");
+    // The short probe programs alone keep about 30 edits free of errors, so the minimum is lower without the corpus.
+    let minimum = if source_files(&grammar_fixtures().join("external"), true).is_empty() { 20 } else { 100 };
+    assert!(compared > minimum, "only {compared} edits kept the tree free of errors");
 }
 
-/// Returns the `test/fixtures` directory of the tree-sitter-sas repository, which contains the probe programs and the
-/// external corpus. The repository is the directory in `TREE_SITTER_SAS_DIR`, or `../tree-sitter-sas` next to this
-/// repository.
+/// Returns the directory of the probe programs and, when it is checked out, the external corpus. It is
+/// `tests/fixtures/grammar` of this repository, or `test/fixtures` of the tree-sitter-sas repository that
+/// `TREE_SITTER_SAS_DIR` names.
 fn grammar_fixtures() -> PathBuf {
-    let repository = std::env::var_os("TREE_SITTER_SAS_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../tree-sitter-sas"));
-    let fixtures = repository.join("test/fixtures");
+    let fixtures = std::env::var_os("TREE_SITTER_SAS_DIR")
+        .map(|repository| PathBuf::from(repository).join("test/fixtures"))
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/grammar"));
     assert!(
         fixtures.is_dir(),
         "{} does not exist. Set TREE_SITTER_SAS_DIR to the tree-sitter-sas repository",

@@ -17,9 +17,11 @@ python scripts/bench_validate.py <baseline binary> <new binary> <workspace dir> 
 
 - `clinical_eval` writes `target/clinical-eval.json`: every seed with its class, file, line, anchors, mutated line, new
   findings and whether it was detected.
-- `external_sweep` (part of the same test file, not ignored: 378 files, 1.7 MB) runs `check --fail-on error` on every
-  `.sas` file under `../tree-sitter-sas/test/fixtures` (or `TREE_SITTER_SAS_DIR`). It asserts exit code 0 or 1, the JSON
-  shape and that every file is listed. It asserts nothing about findings; audit `target/external-sweep.json`.
+- `external_sweep` (part of the same test file, not ignored) runs `check --fail-on error` on every `.sas` file under
+  `tests/fixtures/grammar`, which are the 22 committed probe programs and, when it is checked out, the 356 files of the
+  external corpus. `TREE_SITTER_SAS_DIR` names a tree-sitter-sas repository whose `test/fixtures` is swept instead. It
+  asserts exit code 0 or 1, the JSON shape and that every file is listed. It asserts nothing about findings; audit
+  `target/external-sweep.json`.
 - The benchmark needs Python 3, standard library only. Build both binaries with `--release`. The baseline is a build
   from before the validator. The target file is relative to the workspace or absolute inside it. It reports median and
   p95 (nearest rank; with 5 cold runs, p95 is the slowest run). Cold MCP time runs from process start to the first

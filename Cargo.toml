@@ -2,6 +2,7 @@
 name = "sas-language-server"
 description = "Language server for SAS, DS2 and CASL based on the tree-sitter grammars"
 edition = "2024"
+rust-version = "1.90"
 license = "Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/ThomasThelen/sas-language-server"

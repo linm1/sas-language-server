@@ -1,6 +1,8 @@
 //! Measures `sas-language-server check` as a black box on the synthetic study in `tests/clinical`: no finding on the
-//! clean programs, and precision and recall on seeded errors. A second test sweeps the real-world programs of the
-//! grammar repository. See `docs/validation/EVAL.md`.
+//! clean programs, and precision and recall on seeded errors. A second test sweeps the probe programs in
+//! `tests/fixtures/grammar` and, when it is checked out, the external corpus of real-world programs.
+//! `TREE_SITTER_SAS_DIR` names a tree-sitter-sas repository whose `test/fixtures` is swept instead. See
+//! `docs/validation/EVAL.md`.
 
 mod seeding;
 
@@ -464,10 +466,9 @@ fn clinical_clean_study_has_no_undefined_macro_variable_or_macro() {
 /// `target/external-sweep.json`.
 #[test]
 fn external_sweep() {
-    let repository = std::env::var_os("TREE_SITTER_SAS_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| manifest().join("../tree-sitter-sas"));
-    let root = repository.join("test/fixtures");
+    let root = std::env::var_os("TREE_SITTER_SAS_DIR")
+        .map(|repository| PathBuf::from(repository).join("test/fixtures"))
+        .unwrap_or_else(|| manifest().join("tests/fixtures/grammar"));
     let mut files = Vec::new();
     sas_files(&root, &mut files);
     files.sort();

@@ -1,0 +1,10 @@
+# Public SAS repositories of the external corpus. Each line holds a directory, a URL, a commit and a licence.
+# The server job of .github/workflows/ci.yml checks out each commit into tests/fixtures/grammar/external/<directory>.
+sas-code-examples https://github.com/sassoftware/sas-code-examples.git 579e057f90cd699f744fd6a1c8acaf9243f7ff67 Apache-2.0
+sas-access-samples https://github.com/sassoftware/sas-access-samples.git 6e2fb148ee64aeda1e8e0a5d49689a0145afee13 Apache-2.0
+sas-viya-programming https://github.com/sassoftware/sas-viya-programming.git 38c06ab2051d0fed02cfa8099b10fbacd874ae47 Apache-2.0
+technical-support-code https://github.com/sascommunities/technical-support-code.git 1577d386e7c7e5644eee2b190f064556c4ec0735 Apache-2.0
+sas-dummy-blog https://github.com/sascommunities/sas-dummy-blog.git c2967460b4d6131f7b4cd2355900cc3ad16b96e9 Apache-2.0
+ci360-sas-tools https://github.com/sassoftware/ci360-sas-tools.git 3cd44acfe784f2e9761fd6b8ddd767169d33341f Apache-2.0
+model-management-resources https://github.com/sassoftware/model-management-resources.git 6707023b6f1d43264a65a24cd974e04537296b67 Apache-2.0
+ci360-extensions https://github.com/sassoftware/ci360-extensions.git 6a4573a81a29033d021a637d67baf1e187c2fcd2 Apache-2.0
