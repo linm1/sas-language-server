@@ -1110,6 +1110,7 @@ fn included<'a>(
                 || inner.contains(['&', '%'])
                 || path.has_root()
                 || matches!(path.components().next(), Some(Component::Prefix(_)))
+                || is_windows_absolute(inner)
             {
                 return None;
             }
@@ -1118,6 +1119,14 @@ fn included<'a>(
             Some((file, inner, candidates))
         })
         .collect()
+}
+
+/// Returns true for a path that starts with a drive letter and a colon or with a backslash. Such a path is absolute on
+/// Windows, and the server treats it as absolute on every system, because a program can be edited on one system and
+/// run on another.
+fn is_windows_absolute(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.first() == Some(&b'\\') || bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 /// Returns true when an included file is missing, which means that it can be looked for inside the roots and is in

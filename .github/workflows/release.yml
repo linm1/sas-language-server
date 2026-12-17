@@ -13,9 +13,10 @@ permissions:
   contents: read
 
 jobs:
-  # A tag must name the version of the crate and of the extension. A manual run has no tag and skips this job.
+  # A tag must name the version of the crate and of the extension. A manual run skips this job, also when it is
+  # started on a tag.
   version:
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,7 +24,7 @@ jobs:
       - name: Tag, crate and extension versions
         run: |
           tag="${GITHUB_REF_NAME#v}"
-          crate=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "sas-language-server") | .version')
+          crate=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "sas-language-server") | .version' | tr -d '\r')
           extension=$(node -p "require('./editors/vscode/package.json').version")
           echo "tag $tag, Cargo.toml $crate, editors/vscode/package.json $extension"
           if [ "$tag" != "$crate" ] || [ "$tag" != "$extension" ]; then
@@ -109,7 +110,7 @@ jobs:
       - name: Smoke run
         shell: bash
         run: |
-          crate=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "sas-language-server") | .version')
+          crate=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "sas-language-server") | .version' | tr -d '\r')
           "$EXECUTABLE" --version | tee version.txt
           grep -Fq "$crate" version.txt
           code=0
@@ -182,7 +183,7 @@ jobs:
           if-no-files-found: error
 
       - name: GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*

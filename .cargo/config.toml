@@ -1,0 +1,5 @@
+# The C compiler of MSVC reads a source file in the code page of the system unless it is given /utf-8. The parsers of
+# tree-sitter-casl and tree-sitter-ds2 contain node names outside ASCII, such as the CASL operator ¬=, and their build
+# scripts do not pass /utf-8, so on a system whose code page is not UTF-8 their highlights queries do not compile.
+[env]
+CFLAGS_x86_64_pc_windows_msvc = "/utf-8"
