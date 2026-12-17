@@ -5,20 +5,60 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
-# The grammar crates come from crates.io, so one checkout of this repository is enough. The Rust toolchain is the
-# version that rust-toolchain.toml pins.
+# A tag pushes a GitHub Release. A manual run only uploads the files as the artifact release-files. The release holds
+# a Windows x64 executable and a Linux x64 executable, each as an archive and as a platform VS Code extension that
+# is packed on the runner that built its executable, and SHA256SUMS.txt. The grammar crates come from crates.io, so
+# one checkout of this repository is enough. The Rust toolchain is the version that rust-toolchain.toml pins.
+permissions:
+  contents: read
+
 jobs:
+  # A tag must name the version of the crate and of the extension. A manual run has no tag and skips this job.
+  version:
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tag, crate and extension versions
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          crate=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "sas-language-server") | .version')
+          extension=$(node -p "require('./editors/vscode/package.json').version")
+          echo "tag $tag, Cargo.toml $crate, editors/vscode/package.json $extension"
+          if [ "$tag" != "$crate" ] || [ "$tag" != "$extension" ]; then
+            echo "::error::The tag $GITHUB_REF_NAME does not match the version $crate of Cargo.toml and the version $extension of editors/vscode/package.json."
+            exit 1
+          fi
+
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  # The build runs when the version job is skipped, which is the case for a manual run, and not when it failed.
   build:
+    needs: [version, test]
+    if: ${{ !cancelled() && !failure() }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
-          - { os: macos-latest, target: aarch64-apple-darwin }
-          - { os: macos-latest, target: x86_64-apple-darwin }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          # The Windows executable links the C runtime statically, so it runs without the Visual C++ redistributable.
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            vsix: win32-x64
+            exe: sas-language-server.exe
+            archive: zip
+            rustflags: -C target-feature=+crt-static
+          # The musl target links the server statically, so the executable runs on Linux distributions with an older
+          # glibc.
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            vsix: linux-x64
+            exe: sas-language-server
+            archive: tar.gz
     runs-on: ${{ matrix.os }}
+    env:
+      EXECUTABLE: target/${{ matrix.target }}/release/${{ matrix.exe }}
     steps:
       - uses: actions/checkout@v4
 
@@ -26,43 +66,123 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      # The musl targets link the server statically, so the executable runs on Linux distributions with an older glibc.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
       - name: Install musl-tools
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - name: Build the server
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
         run: cargo build --release --locked --target ${{ matrix.target }}
+
+      # dumpbin is on the path of the Visual Studio developer environment only.
+      - name: Developer environment of Visual Studio
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: The executable has no dynamic C runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dependents = dumpbin /dependents $env:EXECUTABLE | Out-String
+          if ($LASTEXITCODE -ne 0) { throw "dumpbin failed with exit code $LASTEXITCODE" }
+          Write-Output $dependents
+          if ($dependents -match 'VCRUNTIME|api-ms-win-crt') {
+            throw "The executable depends on the dynamic C runtime."
+          }
+
+      - name: The executable is static
+        if: runner.os == 'Linux'
+        run: |
+          file "$EXECUTABLE"
+          file "$EXECUTABLE" | grep -Eq 'statically linked|static-pie linked'
+          # ldd exits with an error status for a static executable.
+          linked=$(ldd "$EXECUTABLE" 2>&1 || true)
+          echo "$linked"
+          echo "$linked" | grep -Eq 'not a dynamic executable|statically linked'
+
+      # The command check exits with 0 without findings, with 1 with findings and with 2 when a file cannot be checked.
+      - name: Smoke run
+        shell: bash
+        run: |
+          crate=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "sas-language-server") | .version')
+          "$EXECUTABLE" --version | tee version.txt
+          grep -Fq "$crate" version.txt
+          code=0
+          "$EXECUTABLE" check tests/clinical/adam/adae.sas || code=$?
+          echo "check exited with $code"
+          if [ "$code" -gt 1 ]; then
+            echo "::error::check exited with $code."
+            exit 1
+          fi
 
       - name: Archive the executable
         shell: bash
         run: |
           mkdir -p dist
           cd target/${{ matrix.target }}/release
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            7z a ../../../dist/sas-language-server-${{ matrix.target }}.zip sas-language-server.exe
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            7z a ../../../dist/sas-language-server-${{ matrix.target }}.zip ${{ matrix.exe }}
           else
-            tar czf ../../../dist/sas-language-server-${{ matrix.target }}.tar.gz sas-language-server
+            tar czf ../../../dist/sas-language-server-${{ matrix.target }}.tar.gz ${{ matrix.exe }}
           fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: editors/vscode/package-lock.json
+
+      - name: Package the VS Code extension for the platform
+        shell: bash
+        run: |
+          node editors/vscode/scripts/copy-server.mjs target/${{ matrix.target }}/release
+          cd editors/vscode
+          npm ci --no-audit --no-fund
+          npm run package -- --target ${{ matrix.vsix }} --out ../../dist/sas-language-server-${{ matrix.vsix }}.vsix
 
       - uses: actions/upload-artifact@v4
         with:
-          name: server-${{ matrix.target }}
+          name: release-${{ matrix.target }}
           path: dist/*
+          if-no-files-found: error
 
-  release:
+  publish:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: server-*
+          pattern: release-*
           merge-multiple: true
           path: dist
 
-      - uses: softprops/action-gh-release@v2
+      - name: Checksums and file list
+        working-directory: dist
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          archives=$(ls -1 *.zip *.tar.gz 2>/dev/null | wc -l)
+          extensions=$(ls -1 *.vsix 2>/dev/null | wc -l)
+          ls -l
+          if [ "$archives" -ne 2 ] || [ "$extensions" -ne 2 ]; then
+            echo "::error::Expected 2 archives and 2 .vsix files, found $archives and $extensions."
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: dist/*
+          if-no-files-found: error
+
+      - name: GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
         with:
           files: dist/*
