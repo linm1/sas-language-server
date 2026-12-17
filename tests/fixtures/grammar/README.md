@@ -8,10 +8,11 @@
 
 ```sh
 grep -v '^#' sources.txt | while read -r directory url commit _; do
-  git init --quiet "external/$directory"
-  git -C "external/$directory" fetch --quiet --depth 1 "$url" "$commit"
-  git -C "external/$directory" checkout --quiet FETCH_HEAD
+  git init --quiet "external/$directory" &&
+    git -C "external/$directory" config core.longpaths true &&
+    git -C "external/$directory" fetch --quiet --depth 1 "$url" "$commit" &&
+    git -C "external/$directory" checkout --quiet FETCH_HEAD || exit 1
 done
 ```
 
-Run the commands in this folder. Each line of `sources.txt` names a directory, a URL, a commit and a licence.
+Run the commands in this folder. Each line of `sources.txt` names a directory, a URL, a commit and a licence. The loop stops with exit status 1 when a repository fails to check out. `core.longpaths` lets Git for Windows check out the files whose paths are longer than 260 characters.

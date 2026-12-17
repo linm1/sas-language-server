@@ -174,8 +174,10 @@ fn incremental_trees_equal_fresh_trees() {
             panic!("undoing the edits of {} ({encoding:?}) gives a different tree: {found}", path.display());
         }
     }
-    // The short probe programs alone keep about 30 edits free of errors, so the minimum is lower without the corpus.
-    let minimum = if source_files(&grammar_fixtures().join("external"), true).is_empty() { 20 } else { 100 };
+    // The short probe programs alone keep about 30 edits free of errors, so the minimum is lower when no file of the
+    // external corpus is edited.
+    let external = grammar_fixtures().join("external");
+    let minimum = if files.iter().any(|path| path.starts_with(&external)) { 100 } else { 20 };
     assert!(compared > minimum, "only {compared} edits kept the tree free of errors");
 }
 

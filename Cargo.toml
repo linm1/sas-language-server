@@ -8,7 +8,7 @@ readme = "README.md"
 repository = "https://github.com/ThomasThelen/sas-language-server"
 keywords = [ "sas", "lsp", "language-server", "tree-sitter" ]
 categories = [ "development-tools" ]
-exclude = [ ".github/", ".vscode/", "editors/" ]
+exclude = [ ".github/", ".vscode/", "editors/", "tests/fixtures/grammar/external/" ]
 version = "0.1.0"
 
 [[bin]]

@@ -25,9 +25,10 @@ jobs:
         run: |
           grep -v '^#' tests/fixtures/grammar/sources.txt | while read -r directory url commit _; do
             target="tests/fixtures/grammar/external/$directory"
-            git init --quiet "$target"
-            git -C "$target" fetch --quiet --depth 1 "$url" "$commit"
-            git -C "$target" checkout --quiet FETCH_HEAD
+            git init --quiet "$target" &&
+              git -C "$target" config core.longpaths true &&
+              git -C "$target" fetch --quiet --depth 1 "$url" "$commit" &&
+              git -C "$target" checkout --quiet FETCH_HEAD || exit 1
           done
 
       - name: Tests, lints and formatting
