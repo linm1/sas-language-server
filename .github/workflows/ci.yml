@@ -4,20 +4,28 @@ on:
   push:
     branches: [main, develop]
   pull_request:
-    branches: [main, develop]
+  workflow_dispatch:
+  workflow_call:
 
 # The grammar crates come from crates.io and the probe programs of the grammar tests are committed in
 # tests/fixtures/grammar, so one checkout of this repository is enough. The server job also checks out the external
-# corpus of those tests. The Rust toolchain is the version that rust-toolchain.toml pins.
+# corpus of those tests. The Rust toolchain is the version that rust-toolchain.toml pins. A pull request into any
+# branch runs this workflow, and release.yml calls it as its test gate.
 jobs:
   server:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@1.90.0
         with:
           components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
 
       # Each line of sources.txt names a directory, a URL and a commit of a public repository.
       - name: External corpus of the grammar tests
@@ -31,9 +39,13 @@ jobs:
               git -C "$target" checkout --quiet FETCH_HEAD || exit 1
           done
 
-      - name: Tests, lints and formatting
+      - name: Tests
+        run: cargo test --locked
+
+      # The lints and the formatting do not depend on the platform, so they run on Linux only.
+      - name: Lints and formatting
+        if: runner.os == 'Linux'
         run: |
-          cargo test --locked
           cargo clippy --locked --all-targets -- --deny warnings
           cargo fmt --check
 
@@ -45,8 +57,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: editors/vscode/package-lock.json
 
       - uses: dtolnay/rust-toolchain@1.90.0
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Build the server into the extension
         run: |
