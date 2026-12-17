@@ -1,22 +1,20 @@
 # sas-language-server
 
-A language server for SAS, DS2 and CASL. It parses files with the SAS, DS2 and CASL grammars of [tree-sitter-sas](https://github.com/ThomasThelen/tree-sitter-sas-lang) and speaks the Language Server Protocol on standard input and output. With `--mcp` it speaks the Model Context Protocol instead and offers the same features as tools to coding agents, as described in [Agent mode](#agent-mode).
+A language server for SAS, DS2 and CASL. It parses files with the SAS, DS2 and CASL grammars of [tree-sitter-sas-lang](https://crates.io/crates/tree-sitter-sas-lang) and speaks the Language Server Protocol on standard input and output. With `--mcp` it speaks the Model Context Protocol instead and offers the same features as tools to coding agents, as described in [Agent mode](#agent-mode).
 
 ## Building and installing
 
-The server needs a Rust toolchain. The parsers are compiled from `src/parser.c` of the three grammars, so no tree-sitter CLI is needed.
+The server needs Rust 1.90, which `rust-toolchain.toml` pins, so rustup installs it at the first `cargo` command in this folder. The grammar crates `tree-sitter-sas-lang`, `tree-sitter-ds2` and `tree-sitter-casl` come from crates.io, and their parsers are compiled from `src/parser.c`, so no tree-sitter CLI and no other repository is needed.
 
-The grammar crates are path dependencies on `../tree-sitter-sas`, so the [tree-sitter-sas](https://github.com/ThomasThelen/tree-sitter-sas-lang) repository is checked out next to this one. The corpus tests parse the probe programs and the external corpus of that repository. `cargo xtask fetch` in tree-sitter-sas checks out the external corpus, and `TREE_SITTER_SAS_DIR` names another location of the repository.
+The grammar tests read the probe programs in `tests/fixtures/grammar/probes`, which are committed. They also read the external corpus in `tests/fixtures/grammar/external` when it exists. The corpus is not committed. It is 8 public repositories at the pinned commits of `tests/fixtures/grammar/sources.txt`, which `tests/fixtures/grammar/README.md` shows how to check out, and which the server job of `.github/workflows/ci.yml` checks out. `tests/incremental.rs` asserts more than 100 compared edits with the corpus and more than 20 with the probe programs alone. `TREE_SITTER_SAS_DIR` names a tree-sitter-sas repository whose `test/fixtures` replaces `tests/fixtures/grammar`.
 
 ```sh
-git clone https://github.com/ThomasThelen/tree-sitter-sas-lang ../tree-sitter-sas
-(cd ../tree-sitter-sas && cargo xtask fetch)
 cargo build --release              # target/release/sas-language-server
 cargo install --path .             # installs sas-language-server into ~/.cargo/bin
 cargo test
 ```
 
-A tag that starts with `v` builds the server for x86_64 and aarch64 Linux, x86_64 and aarch64 macOS and x86_64 Windows, and `.github/workflows/release.yml` attaches one archive per platform to the GitHub release.
+A tag that starts with `v` runs `.github/workflows/release.yml`, which runs the tests of `.github/workflows/ci.yml` on Linux and Windows and then builds the server for x86_64 Windows, with the C runtime linked statically, and for x86_64 Linux with musl, so the Linux executable is static. The tag must equal the versions of `Cargo.toml` and `editors/vscode/package.json`. The GitHub release holds one archive per platform, a VS Code extension for `win32-x64` and one for `linux-x64` that each contain the server, and `SHA256SUMS.txt`. The files are not signed. A manual run of the workflow builds the same files as the artifact `release-files` and publishes no release.
 
 `sas-language-server --version` prints the version and `--help` prints the usage text. Without `--mcp` the server speaks the Language Server Protocol, and `--stdio` is accepted for clients that pass it. `--mcp` and `--root <dir>` start the MCP server of [Agent mode](#agent-mode), and `check` [checks files](#checking-files).
 
@@ -58,7 +56,7 @@ Each request runs to completion before the next one starts. A request whose `$/c
 - A macro parameter and a name of a `%LOCAL` statement are local to their macro definition. Other macro variables are global. A macro variable reference resolves to the definitions in its own file when the file has any, and otherwise to the definitions in the workspace.
 - `&name` and `&name.` are resolved. References that are built from several pieces, such as `&&v&i`, are not resolved.
 - `%LET`, `%GLOBAL`, `%LOCAL`, `%DO`, macro parameters, `call symput` and `call symputx` with a quoted name, and the `INTO :name` clause of PROC SQL define macro variables. `symget` with a quoted name refers to one. A numbered range such as `INTO :v1 - :v9` defines the names in between for the check of undefined macro variables.
-- A file that computes macro variable names, as in `call symputx(cats('v', i), x)` or `%let &name = 1;`, gets no diagnostics for undefined macro variables, because its references can name variables that only exist when the program runs. Each undefined name is reported once per file, with information severity.
+- A file that computes macro variable names, as in `call symputx(cats('v', i), x)` or `%let &name = 1;`, gets no diagnostics for undefined macro variables, because its references can name variables that only exist when the program runs. Each undefined name is reported once per file, with warning severity. A call of a workspace macro defines the macro variables that the macro creates from the value of a parameter, as `docs/validation/CONTRACT.md` describes for SAS006.
 - A call such as `v(1)` refers to an array when the step has an ARRAY statement for `v`, and otherwise to a function.
 - In DS2, a variable is local to the method or program that declares it. An undeclared variable belongs to its program. A method of a package is named with its package, so that `p.add()` after `dcl package pkg p();` refers to the method `add` of the package `pkg` in any file. In CASL, a function parameter and a variable that a function assigns are local to the function.
 
@@ -309,8 +307,9 @@ The hook configuration files are `.claude/settings.json`, `.codex/hooks.json`, `
 | `src/builtins.rs` | names and descriptions of built-in functions, CALL routines, procedures, statements, macro language elements, automatic macro variables and formats |
 | `tests/protocol.rs` | a session of requests on an in-memory connection |
 | `tests/check_cli.rs` | the `check` command and the hook input of each agent |
-| `tests/corpus.rs` | every feature at many positions of the probe programs and the external corpus, with UTF-8 and UTF-16 positions |
+| `tests/corpus.rs` | every feature at many positions of the probe programs and, when it is checked out, the external corpus, with UTF-8 and UTF-16 positions |
 | `tests/incremental.rs` | random edits through incremental parsing, compared with fresh parses |
+| `tests/fixtures/grammar/` | the probe programs of the grammar tests, the pinned commits of the external corpus and the folder that the corpus is checked out into |
 | `tests/mcp_parity.rs` | every tool in both encodings, compared with the response of the language server to the same request |
 | `tests/mcp_behaviour.rs` | the command line, the MCP messages, the errors, the cross-file results and the reading of files that change on disk |
 | `.mcp.json`, `.codex/config.toml`, `.agents/mcp_config.json` | the MCP server for Claude Code, Codex CLI and Antigravity |

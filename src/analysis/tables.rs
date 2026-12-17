@@ -60,6 +60,11 @@ pub struct Table {
     pub sources: Vec<Source>,
     /// The lists that apply to the variables, in order.
     pub filters: Vec<Filter>,
+    /// The lower-case names that occur anywhere in the step or query that creates the data set.
+    pub names: HashSet<String>,
+    /// True when the step or query generates no statements and reads only data sets with plain names, so that its
+    /// variables are among `names` and the variables of `sources`.
+    pub complete: bool,
 }
 
 /// Returns the data sets that a SAS document creates.
@@ -182,6 +187,7 @@ fn data_step(document: &Document, step: Node, tables: &mut Vec<Table>) {
     let mut columns = Vec::new();
     let mut sources = Vec::new();
     let mut filter = Filter::default();
+    let (occurring, mut complete) = occurring_names(document, step);
     let mut stack = vec![step];
     while let Some(node) = stack.pop() {
         match node.kind() {
@@ -214,8 +220,9 @@ fn data_step(document: &Document, step: Node, tables: &mut Vec<Table>) {
             "set_statement" | "merge_statement" | "update_statement" | "modify_statement" => {
                 let mut cursor = node.walk();
                 for dataset in node.children_by_field_name("dataset", &mut cursor) {
-                    if let Some(name) = dataset_key(document, dataset) {
-                        sources.push(Source { name, filter: dataset_filter(document, dataset) });
+                    match dataset_key(document, dataset) {
+                        Some(name) => sources.push(Source { name, filter: dataset_filter(document, dataset) }),
+                        None => complete = false,
                     }
                 }
             }
@@ -255,7 +262,15 @@ fn data_step(document: &Document, step: Node, tables: &mut Vec<Table>) {
             filters.push(options);
         }
         let range = document.node_range(dataset.child_by_field_name("name").unwrap_or(dataset));
-        tables.push(Table { name, range, columns: unique(columns.clone()), sources: sources.clone(), filters });
+        tables.push(Table {
+            name,
+            range,
+            columns: unique(columns.clone()),
+            sources: sources.clone(),
+            filters,
+            names: occurring.clone(),
+            complete,
+        });
     }
 }
 
@@ -276,12 +291,16 @@ fn create_table(document: &Document, statement: Node, tables: &mut Vec<Table>) {
     }
     let Some(specification) = specification else { return };
     let mut from = Vec::new();
+    let (names, mut complete) = occurring_names(document, statement);
     let mut stack = vec![specification];
     while let Some(node) = stack.pop() {
-        if node.kind() == "table_primary"
-            && let Some(dataset) = node.child_by_field_name("table").filter(|table| table.kind() == "dataset")
-            && let Some(key) = dataset_key(document, dataset)
-        {
+        if node.kind() == "table_primary" {
+            let table = node.child_by_field_name("table").filter(|table| table.kind() == "dataset");
+            // A subquery or a name with a macro reference reads variables that the index does not know.
+            let Some(key) = table.and_then(|dataset| dataset_key(document, dataset)) else {
+                complete = false;
+                continue;
+            };
             let member = key.split_once('.').map(|(_, member)| member.to_string()).unwrap_or_default();
             let alias = node.child_by_field_name("alias").map(|alias| document.node_text(alias).to_ascii_lowercase());
             from.push((key, alias.unwrap_or(member)));
@@ -321,7 +340,7 @@ fn create_table(document: &Document, statement: Node, tables: &mut Vec<Table>) {
         }
     }
     let range = document.node_range(target.child_by_field_name("name").unwrap_or(target));
-    tables.push(Table { name, range, columns: unique(columns), sources, filters: Vec::new() });
+    tables.push(Table { name, range, columns: unique(columns), sources, filters: Vec::new(), names, complete });
 }
 
 /// Records the output data set of a PROC SORT step with OUT=, which has the variables of the DATA= data set.
@@ -355,14 +374,42 @@ fn proc_sort(document: &Document, step: Node, tables: &mut Vec<Table>) {
     if let (Some((source, source_filter)), Some((name, dataset, filter))) = (input, output) {
         let range = document.node_range(dataset.child_by_field_name("name").unwrap_or(dataset));
         let filters = if filter.is_empty() { Vec::new() } else { vec![filter] };
+        let (names, complete) = occurring_names(document, step);
         tables.push(Table {
             name,
             range,
             columns: Vec::new(),
             sources: vec![Source { name: source, filter: source_filter }],
             filters,
+            names,
+            complete,
         });
     }
+}
+
+/// Returns the lower-case names of the identifiers of a step or query, and false when it holds a macro call statement,
+/// `%IF`, `%DO`, `%INCLUDE` or a statement that starts with `&` or `%`, which can generate statements.
+fn occurring_names(document: &Document, node: Node) -> (HashSet<String>, bool) {
+    let mut names = HashSet::new();
+    let mut complete = true;
+    let mut stack = vec![node];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "identifier" => {
+                names.insert(document.node_text(node).to_ascii_lowercase());
+            }
+            "macro_call_statement" | "macro_if_statement" | "macro_do_statement" | "include_statement" => {
+                complete = false
+            }
+            kind if kind.ends_with("_statement") && document.node_text(node).starts_with(['&', '%']) => {
+                complete = false
+            }
+            _ => {}
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.children(&mut cursor));
+    }
+    (names, complete)
 }
 
 /// Removes repeated names, ignoring letter case and keeping the first spelling.

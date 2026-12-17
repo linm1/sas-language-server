@@ -1,6 +1,8 @@
 //! Measures `sas-language-server check` as a black box on the synthetic study in `tests/clinical`: no finding on the
-//! clean programs, and precision and recall on seeded errors. A second test sweeps the real-world programs of the
-//! grammar repository. See `docs/validation/EVAL.md`.
+//! clean programs, and precision and recall on seeded errors. A second test sweeps the probe programs in
+//! `tests/fixtures/grammar` and, when it is checked out, the external corpus of real-world programs.
+//! `TREE_SITTER_SAS_DIR` names a tree-sitter-sas repository whose `test/fixtures` is swept instead. See
+//! `docs/validation/EVAL.md`.
 
 mod seeding;
 
@@ -293,7 +295,7 @@ const KNOWN_GRAMMAR_GAPS: [(&str, &str); 6] = [
 #[test]
 fn clinical_eval() {
     let sources = corpus();
-    let seeds = seeds(&sources);
+    let mut seeds = seeds(&sources);
     println!("{}", counts(&seeds));
 
     let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join("clinical-eval");
@@ -304,6 +306,15 @@ fn clinical_eval() {
     let report = check(&clean_root, "warning", &names)
         .unwrap_or_else(|error| panic!("`check` is not implemented or does not follow the contract: {error}"));
     let clean = findings(&report);
+    // The contract drops SAS006 in a file with a SAS001, SAS002, SAS003 or SAS008 finding, so a misspelled macro variable there is a gap.
+    for seed in seeds.iter_mut().filter(|seed| seed.class == "undefined_macro_var") {
+        let syntax = clean.get(&seed.file).is_some_and(|found| {
+            found.iter().any(|f| matches!(f.rule.as_str(), "SAS001" | "SAS002" | "SAS003" | "SAS008"))
+        });
+        if syntax {
+            seed.anchors.iter_mut().for_each(|anchor| anchor.rules.clear());
+        }
+    }
     // The baseline has exactly one entry for each program, so that none can drop out of the gate on clean files.
     assert_eq!(report["files"].as_array().map(Vec::len), Some(names.len()), "one entry per clean program");
     assert!(names.iter().all(|name| clean.contains_key(name)), "a clean program is missing from the report");
@@ -422,14 +433,42 @@ fn clinical_eval() {
     assert!(failures.is_empty(), "{}\nsee {}", failures.join("\n"), output.display());
 }
 
+/// The clean study defines every macro variable it uses. 33 of them are created by a workspace macro from a parameter,
+/// such as `%m_count(data=adam.adsl, mvar=n1);` and `%m_trtmeta(prefix=bign);`, so the calls define them.
+#[test]
+fn clinical_clean_study_has_no_undefined_macro_variable_or_macro() {
+    let names: Vec<String> = corpus().iter().map(|s| s.path.clone()).collect();
+    let output = Command::new(env!("CARGO_BIN_EXE_sas-language-server"))
+        .args(["check", "--root", ".", "--format", "json", "--include-info"])
+        .args(&names)
+        .current_dir(manifest().join("tests/clinical"))
+        .env_remove("SAS_LANGUAGE_SERVER_SETTINGS")
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).expect("`check` writes the JSON of the contract");
+    assert_eq!(report["files"].as_array().map(Vec::len), Some(names.len()), "one entry per clean program");
+    let found: Vec<String> = report["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|file| {
+            let path = file["path"].as_str().unwrap_or("");
+            let found = file["findings"].as_array().into_iter().flatten();
+            found
+                .filter(|f| matches!(f["rule"].as_str(), Some("SAS006" | "SAS026")))
+                .map(move |f| format!("{path}:{} {}", f["line"], f["message"]))
+        })
+        .collect();
+    assert!(found.is_empty(), "{} findings:\n  {}", found.len(), found.join("\n  "));
+}
+
 /// Real-world programs that no language model wrote. Nothing is asserted about the findings: a person audits
 /// `target/external-sweep.json`.
 #[test]
 fn external_sweep() {
-    let repository = std::env::var_os("TREE_SITTER_SAS_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| manifest().join("../tree-sitter-sas"));
-    let root = repository.join("test/fixtures");
+    let root = std::env::var_os("TREE_SITTER_SAS_DIR")
+        .map(|repository| PathBuf::from(repository).join("test/fixtures"))
+        .unwrap_or_else(|| manifest().join("tests/fixtures/grammar"));
     let mut files = Vec::new();
     sas_files(&root, &mut files);
     files.sort();

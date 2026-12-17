@@ -50,11 +50,14 @@ pub(super) struct Program {
     blocks: Vec<Block>,
     /// The positions of the `%macro` statements that have a `%mend`.
     pub closed_macros: HashSet<usize>,
+    /// The position of each character outside ASCII that is not in a comment or data lines, and true for one inside a
+    /// quoted string.
+    pub characters: Vec<(usize, bool)>,
 }
 
 impl Program {
     pub fn read(text: &str, has_error: bool) -> Program {
-        let (statements, runaway) = statements(text, has_error);
+        let (statements, runaway, characters) = statements(text, has_error);
         let mut boundaries = Vec::new();
         for statement in &statements {
             match statement.first() {
@@ -71,7 +74,7 @@ impl Program {
             .filter(|statement| statement.first() == "%macro" && !open.contains(&statement.start))
             .map(|statement| statement.start)
             .collect();
-        Program { statements, runaway, boundaries, blocks, closed_macros }
+        Program { statements, runaway, boundaries, blocks, closed_macros, characters }
     }
 
     /// Returns the syntax findings to publish. `rules` are the findings of the other rules.
@@ -310,13 +313,16 @@ fn after_string(bytes: &[u8], at: usize) -> usize {
     bytes.len()
 }
 
+/// The statements of a program, its strings that run over statements and its characters outside ASCII.
+type Scanned = (Vec<Statement>, Vec<(usize, usize)>, Vec<(usize, bool)>);
+
 /// Returns the statements of a program and, when the parser found an error, its strings that run over statements. Such
 /// a string is read as closed on its first line, so that the code after it is read as code. A program without errors
-/// can hold code in a string, as PROC CAS does.
-fn statements(text: &str, has_error: bool) -> (Vec<Statement>, Vec<(usize, usize)>) {
+/// can hold code in a string, as PROC CAS does. The characters outside ASCII come with true when they are in a string.
+fn statements(text: &str, has_error: bool) -> Scanned {
     let bytes = text.as_bytes();
     let find = |from: usize, what: &str| text[from..].find(what).map_or(text.len(), |index| from + index);
-    let (mut statements, mut runaway) = (Vec::new(), Vec::new());
+    let (mut statements, mut runaway, mut characters) = (Vec::new(), Vec::new(), Vec::new());
     let mut words: Vec<(usize, String)> = Vec::new();
     let mut at = 0;
     while at < bytes.len() {
@@ -336,6 +342,7 @@ fn statements(text: &str, has_error: bool) -> (Vec<Statement>, Vec<(usize, usize
                 let line = &text[at..find(at, "\n")];
                 end = at + line.find(';').unwrap_or(line.len());
             }
+            characters.extend(text[at..end].char_indices().filter(|(_, c)| !c.is_ascii()).map(|(i, _)| (at + i, true)));
             at = end;
         } else if byte == b';' {
             at += 1;
@@ -354,6 +361,9 @@ fn statements(text: &str, has_error: bool) -> (Vec<Statement>, Vec<(usize, usize
                 }
             } else {
                 end = at + text[at..].chars().next().map_or(1, char::len_utf8);
+                if !byte.is_ascii() {
+                    characters.push((at, false));
+                }
             }
             words.push((at, text[at..end].to_ascii_lowercase()));
             at = end;
@@ -362,7 +372,7 @@ fn statements(text: &str, has_error: bool) -> (Vec<Statement>, Vec<(usize, usize
     if let Some(&(start, _)) = words.first() {
         statements.push(Statement { start, end: text.len(), words });
     }
-    (statements, runaway)
+    (statements, runaway, characters)
 }
 
 /// Returns where code continues after a statement, past data lines and the code of another language.

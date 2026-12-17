@@ -136,7 +136,7 @@ fn check(roots: Roots, settings: Settings, targets: &[Target], include_info: boo
     workspace.roots = roots;
     let mut questions = Questions::default();
     for target in targets {
-        questions.extend(diagnostics::questions(&workspace.settings, &target.document, include_info));
+        questions.extend(diagnostics::questions(&workspace.settings, &target.document));
     }
     if !questions.is_empty() {
         let directories = workspace.roots.directories();

@@ -1,10 +1,10 @@
-//! The checks of the SAS tree, SAS004, SAS005 and SAS010 to SAS027 of `docs/validation/CONTRACT.md`.
+//! The checks of the SAS tree, SAS004, SAS005, SAS010 to SAS030 of `docs/validation/CONTRACT.md`.
 //!
-//! One walk of the tree reports what the program alone shows and collects what needs the workspace: the macro
-//! variables of single-quoted strings and the macro calls. `questions` names what the workspace has to answer, so
-//! that a caller can leave out the files that answer nothing.
+//! One walk of the tree reports what the program alone shows. It also collects what needs the workspace, which is the
+//! macro variables of single-quoted strings, the macro calls and the data sets whose variables a check needs.
+//! `questions` names what the workspace has to answer, so that a caller can leave out the files that answer nothing.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use lsp_types::Range;
@@ -12,8 +12,9 @@ use serde_json::json;
 use tree_sitter::Node;
 
 use super::{Finding, defined_outside_programs};
-use crate::analysis::{FileSymbols, SymbolKind};
-use crate::builtins;
+use crate::analysis::tables::dataset_key;
+use crate::analysis::{FileSymbols, MacroSignature, SymbolKind, has_word};
+use crate::builtins::{self, is_macro_keyword, is_sas_macro};
 use crate::document::Document;
 use crate::language::Dialect;
 use crate::roots::Roots;
@@ -21,35 +22,37 @@ use crate::settings::Settings;
 use crate::workspace::Workspace;
 
 /// The names whose definitions, in other files, can change the findings of a document.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Questions {
     /// Lower-case names of macro variables.
     pub variables: HashSet<String>,
     /// Lower-case names of macros.
     pub macros: HashSet<String>,
+    /// Lower-case two-level names of data sets.
+    pub tables: HashSet<String>,
+    /// Lower-case names of macros whose calls can define macro variables.
+    pub calls: HashSet<String>,
 }
 
 impl Questions {
     pub fn is_empty(&self) -> bool {
-        self.variables.is_empty() && self.macros.is_empty()
+        self.variables.is_empty() && self.macros.is_empty() && self.tables.is_empty() && self.calls.is_empty()
     }
 
     pub fn extend(&mut self, other: Questions) {
         self.variables.extend(other.variables);
         self.macros.extend(other.macros);
+        self.tables.extend(other.tables);
+        self.calls.extend(other.calls);
     }
 }
 
-/// Returns the names that the workspace has to know about to check a document. Without `include_info` the names that
-/// only information findings need are left out.
-pub fn questions(settings: &Settings, document: &Document, include_info: bool) -> Questions {
+/// Returns the names that the workspace has to know about to check a document.
+pub fn questions(settings: &Settings, document: &Document) -> Questions {
     let mut questions = Questions::default();
-    if document.dialect != Dialect::Sas && !include_info {
-        return questions;
-    }
     let symbols = &document.symbols;
     let workspace = Workspace { settings: settings.clone(), ..Workspace::default() };
-    if include_info && settings.diagnostics.undefined_macro_variables && !symbols.dynamic_macro_variables {
+    if settings.diagnostics.undefined_macro_variables && !symbols.dynamic_macro_variables {
         for occurrence in &symbols.occurrences {
             let name = occurrence.name.as_str();
             if occurrence.kind == SymbolKind::MacroVariable
@@ -59,6 +62,11 @@ pub fn questions(settings: &Settings, document: &Document, include_info: bool) -
             {
                 questions.variables.insert(name.to_string());
             }
+        }
+        // Calls in other files of the macros of the document can define the variables.
+        if !questions.variables.is_empty() {
+            let creators = symbols.macros.iter().filter(|signature| !signature.creates.is_empty());
+            questions.calls.extend(creators.map(|signature| signature.name.clone()));
         }
     }
     if document.dialect != Dialect::Sas {
@@ -71,11 +79,21 @@ pub fn questions(settings: &Settings, document: &Document, include_info: bool) -
         }
     }
     for call in &scan.calls {
-        let asked_for_existence = include_info && !is_sas_macro(&call.name) && !defines_macro(symbols, &call.name);
+        let asked_for_existence = !is_sas_macro(&call.name) && !defines_macro(symbols, &call.name);
         // SAS027 needs every definition of the macro, so a definition in the document does not answer it.
         let asked_for_parameters = !call.keywords.is_empty() && !is_macro_keyword(&call.name);
         if asked_for_existence || asked_for_parameters {
             questions.macros.insert(call.name.clone());
+        }
+    }
+    // SAS021 and SAS022 need every definition of the macros that a step calls, also when the document defines them.
+    questions.macros.extend(scan.by_macros);
+    // The data sets of the document that SAS029 reads lead to the data sets that they read in turn.
+    let mut waiting = scan.read_tables;
+    while let Some(name) = waiting.pop() {
+        if questions.tables.insert(name.clone()) {
+            let tables = symbols.tables.iter().filter(|table| table.name == name);
+            waiting.extend(tables.flat_map(|table| table.sources.iter().map(|source| source.name.clone())));
         }
     }
     questions
@@ -93,19 +111,52 @@ pub(super) fn files<'a>(workspace: &'a Workspace, document: &'a Document) -> imp
         .chain(workspace.files().filter(|(uri, _)| **uri != document.uri).map(|(_, file)| file))
 }
 
+/// Returns the lower-case names of the macro variables that the macro calls of the workspace create through the
+/// parameters of the macros, and the lower-case prefixes of the names that they create.
+///
+/// The value of a parameter, or its default value when the call does not give it, defines the variable that it names
+/// when it is one SAS name. It defines every name that starts with its leading SAS name when the macro adds text to the
+/// value or when the name is followed by `&` or `%`. A value that starts with `&` or `%` defines nothing.
+pub(super) fn created_variables(workspace: &Workspace, document: &Document) -> (HashSet<String>, Vec<String>) {
+    let mut exact = HashSet::new();
+    let mut prefixes = Vec::new();
+    let creators: Vec<&MacroSignature> = files(workspace, document)
+        .flat_map(|file| file.macros.iter())
+        .filter(|signature| !signature.creates.is_empty())
+        .collect();
+    if creators.is_empty() {
+        return (exact, prefixes);
+    }
+    let is_name = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    for call in files(workspace, document).flat_map(|file| file.calls.iter()) {
+        for signature in creators.iter().filter(|signature| signature.name == call.name) {
+            for created in &signature.creates {
+                let position = signature.parameters.iter().position(|parameter| *parameter == created.parameter);
+                let value = call
+                    .keywords
+                    .iter()
+                    .find(|(keyword, _)| *keyword == created.parameter)
+                    .map(|(_, value)| value)
+                    .or_else(|| position.and_then(|position| call.positional.get(position)))
+                    .or(created.default.as_ref());
+                let Some(value) = value.map(|value| value.to_ascii_lowercase()) else { continue };
+                let (name, rest) = value.split_at(value.bytes().take_while(|byte| is_name(*byte)).count());
+                if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') {
+                    continue;
+                }
+                if created.exact && rest.is_empty() {
+                    exact.insert(name.to_string());
+                } else if !created.exact || rest.starts_with(['&', '%']) {
+                    prefixes.push(name.to_string());
+                }
+            }
+        }
+    }
+    (exact, prefixes)
+}
+
 fn defines_macro(file: &FileSymbols, name: &str) -> bool {
     file.macros.iter().any(|signature| signature.name == name)
-}
-
-/// Returns true for the functions and statements of the macro language, such as `%sysfunc` and `%put`.
-fn is_macro_keyword(name: &str) -> bool {
-    let name = format!("%{name}");
-    builtins::macro_function(&name).is_some() || builtins::keyword(builtins::MACRO_STATEMENTS, &name).is_some()
-}
-
-/// Returns true for the macros that SAS supplies.
-fn is_sas_macro(name: &str) -> bool {
-    is_macro_keyword(name) || builtins::AUTOCALL_MACROS.contains(&name)
 }
 
 /// Returns true when the text up to the end of a `%END` holds at least as many `%DO` as `%END`, comments left out. The
@@ -161,8 +212,13 @@ fn macro_call(workspace: &Workspace, document: &Document, call: &Call, found: &m
         }
         return;
     };
-    // Equal definitions count as one, such as those of a file that is reachable under two spellings.
-    if definitions.any(|other| other != definition) || definition.parmbuff || is_macro_keyword(&call.name) {
+    // Definitions that are equal by name, parameters and PARMBUFF count as one, such as those of a file that is reachable
+    // under two spellings.
+    let different = |other: &&crate::analysis::MacroSignature| {
+        (&other.name, &other.parameters, other.parmbuff)
+            != (&definition.name, &definition.parameters, definition.parmbuff)
+    };
+    if definitions.any(|other| different(&other)) || definition.parmbuff || is_macro_keyword(&call.name) {
         return;
     }
     for (name, display, range) in &call.keywords {
@@ -214,6 +270,10 @@ struct Scan {
     generators: Vec<(usize, String)>,
     /// The macros of the document whose body closes an ODS destination.
     closing_macros: HashSet<String>,
+    /// The lower-case names of the macros whose definitions decide whether SAS021 and SAS022 check a step.
+    by_macros: Vec<String>,
+    /// The lower-case two-level names of the data sets whose variables decide SAS029.
+    read_tables: Vec<String>,
     /// The bytes of the comments so far, in the order of the text.
     comments: Vec<std::ops::Range<usize>>,
 }
@@ -250,7 +310,8 @@ fn visit(workspace: &Workspace, document: &Document, node: Node, context: Contex
             inner.in_macro = true;
             mend_name(document, node, &mut scan.found);
         }
-        "data_step" => data_step(document, node, &mut scan.found),
+        "data_step" => data_step(workspace, document, node, scan),
+        "if_statement" => identical_branches(document, node, &mut scan.found),
         "proc_step" => proc_sort(document, node, &mut scan.found),
         "proc_statement" => procedure_name(workspace, document, node, &mut scan.found),
         "macro_if_statement" | "macro_else_clause" | "macro_do_statement" => {
@@ -357,19 +418,22 @@ fn mend_name(document: &Document, node: Node, found: &mut Vec<Finding>) {
     }
 }
 
-/// Returns true when a step holds code that can generate statements which the step does not show.
-fn generates_statements(document: &Document, step: Node) -> bool {
+/// Returns the nodes of a step that can generate statements which the step does not show.
+fn generators<'tree>(document: &Document, step: Node<'tree>) -> Vec<Node<'tree>> {
+    let mut found = Vec::new();
     let mut stack = vec![step];
     while let Some(node) = stack.pop() {
         match node.kind() {
-            "macro_call_statement" | "macro_if_statement" | "macro_do_statement" | "include_statement" => return true,
-            "generic_statement" if document.node_text(node).starts_with(['&', '%']) => return true,
+            "macro_call_statement" | "macro_if_statement" | "macro_do_statement" | "include_statement" => {
+                found.push(node)
+            }
+            "generic_statement" if document.node_text(node).starts_with(['&', '%']) => found.push(node),
             _ => {}
         }
         let mut cursor = node.walk();
         stack.extend(node.children(&mut cursor));
     }
-    false
+    found
 }
 
 /// Returns the nodes of a step in the order of the text.
@@ -385,17 +449,34 @@ fn descendants(step: Node<'_>) -> Vec<Node<'_>> {
     nodes
 }
 
-/// SAS005, SAS020, SAS021 and SAS022.
-fn data_step(document: &Document, step: Node, found: &mut Vec<Finding>) {
+/// SAS005, SAS020, SAS021, SAS022 and SAS029.
+fn data_step(workspace: &Workspace, document: &Document, step: Node, scan: &mut Scan) {
     let nodes = descendants(step);
-    let generates = generates_statements(document, step) || nodes.iter().any(|node| node.kind() == "macro_definition");
+    let generators = generators(document, step);
+    let defines_macro = nodes.iter().any(|node| node.kind() == "macro_definition");
+    let generates = !generators.is_empty() || defines_macro;
     if !generates {
-        labels(document, &nodes, found);
+        labels(document, &nodes, &mut scan.found);
     }
-    symput_references(document, &nodes, found);
-    if generates || step.has_error() {
+    symput_references(document, &nodes, &mut scan.found);
+    if step.has_error() {
         return;
     }
+    if !generates {
+        truncation(workspace, document, &nodes, scan);
+    }
+    let checks_by = nodes.iter().any(|node| matches!(node.kind(), "merge_statement" | "member_expression"));
+    if generates {
+        // Calls of macros whose definitions and arguments cannot write a BY statement leave SAS021 and SAS022 on.
+        let calls: Option<Vec<String>> = generators.iter().map(|node| call_without_by(document, *node)).collect();
+        let Some(calls) = calls.filter(|_| checks_by && !defines_macro) else { return };
+        let checked = calls.iter().all(|name| definitions_without_by(workspace, document, name));
+        scan.by_macros.extend(calls);
+        if !checked {
+            return;
+        }
+    }
+    let found = &mut scan.found;
     let by_statements: Vec<&Node> = nodes.iter().filter(|node| node.kind() == "by_statement").collect();
     first_and_last(document, &nodes, &by_statements, found);
     if by_statements.is_empty() {
@@ -412,6 +493,205 @@ fn data_step(document: &Document, step: Node, found: &mut Vec<Finding>) {
             }
         }
     }
+}
+
+/// Returns the lower-case name of the macro of a macro call statement whose arguments hold no `&`, `%` or word `by`,
+/// or nothing for another statement.
+fn call_without_by(document: &Document, statement: Node) -> Option<String> {
+    let call = statement
+        .named_child(0)
+        .filter(|call| statement.kind() == "macro_call_statement" && call.kind() == "macro_call")?;
+    let name = lower(document, call.child_by_field_name("name")?);
+    let arguments = call.child_by_field_name("arguments").map_or("", |arguments| document.node_text(arguments));
+    let quiet = !arguments.contains(['&', '%']) && !has_word(arguments, "by");
+    quiet.then(|| name.trim_start_matches('%').to_string())
+}
+
+/// Returns true when the workspace defines a macro and no definition of it can write a BY statement.
+fn definitions_without_by(workspace: &Workspace, document: &Document, name: &str) -> bool {
+    let mut definitions =
+        files(workspace, document).flat_map(|file| file.macros.iter()).filter(|signature| signature.name == name);
+    let mut defined = false;
+    definitions.all(|signature| {
+        defined = true;
+        !signature.can_write_by
+    }) && defined
+}
+
+/// The statements that give a variable its length or type before its first assignment can.
+const DECLARATIONS: [&str; 7] = [
+    "length_statement",
+    "attrib_statement",
+    "format_statement",
+    "informat_statement",
+    "array_statement",
+    "retain_statement",
+    "input_statement",
+];
+
+/// SAS029.
+fn truncation(workspace: &Workspace, document: &Document, nodes: &[Node], scan: &mut Scan) {
+    let mut declared = HashSet::new();
+    let mut first: HashMap<String, Node> = HashMap::new();
+    for node in nodes {
+        let length_option = node.kind().ends_with("option") && lower(document, *node).starts_with("length");
+        if DECLARATIONS.contains(&node.kind()) || length_option {
+            let names = descendants(*node).into_iter().filter(|name| name.kind() == "identifier");
+            declared.extend(names.map(|name| lower(document, name)));
+        }
+        // The name of a data set is not a variable.
+        if node.kind() == "identifier" && node.parent().is_none_or(|parent| parent.kind() != "dataset_name") {
+            first.entry(lower(document, *node)).or_insert(*node);
+        }
+    }
+    let assignments: Vec<(String, Node, Node)> = nodes
+        .iter()
+        .filter(|node| node.kind() == "assignment_statement")
+        .filter_map(|node| {
+            let left = node.child_by_field_name("left").filter(|left| left.kind() == "identifier")?;
+            Some((lower(document, left), left, node.child_by_field_name("right")?))
+        })
+        .collect();
+    for (name, left, value) in &assignments {
+        if first.get(name) != Some(left) || declared.contains(name) {
+            continue;
+        }
+        let Some(length) = constant(document, *value).map(|text| text.len()) else { continue };
+        let longer: Vec<(Node, String)> = assignments
+            .iter()
+            .filter(|(other, later, _)| other == name && later.start_byte() > left.start_byte())
+            .filter_map(|(_, _, later)| Some((*later, constant(document, *later)?)))
+            .filter(|(_, text)| text.len() > length)
+            .collect();
+        if longer.is_empty() {
+            continue;
+        }
+        let reads: Option<Vec<String>> = nodes
+            .iter()
+            .filter(|node| {
+                matches!(node.kind(), "set_statement" | "merge_statement" | "update_statement" | "modify_statement")
+                    && node.start_byte() < left.start_byte()
+            })
+            .flat_map(|statement| {
+                let mut cursor = statement.walk();
+                statement.children_by_field_name("dataset", &mut cursor).collect::<Vec<_>>()
+            })
+            .map(|dataset| dataset_key(document, dataset))
+            .collect();
+        let Some(reads) = reads else { continue };
+        scan.read_tables.extend(reads.iter().cloned());
+        let read_elsewhere = reads
+            .iter()
+            .any(|table| known_columns(workspace, document, table, 0).is_none_or(|columns| columns.contains(name)));
+        if read_elsewhere {
+            continue;
+        }
+        let display = document.node_text(*left);
+        for (later, text) in longer {
+            scan.found.push(Finding::new(
+                "SAS029",
+                document.node_range(later),
+                format!(
+                    "The length of `{display}` is {length} from its first assignment, so \"{text}\" is truncated to \"{}\"",
+                    &text[..length]
+                ),
+                format!("Add a LENGTH statement for {display} before its first use, with the length of the longest value."),
+            ));
+        }
+    }
+}
+
+/// Returns the value of a quoted character constant without suffix whose characters are ASCII, or nothing for another
+/// expression. A double-quoted constant with `&` or `%` gets its value from the macro processor and gives nothing.
+fn constant(document: &Document, node: Node) -> Option<String> {
+    let text = document.node_text(node);
+    let quote = text.chars().next().filter(|quote| matches!(quote, '\'' | '"'))?;
+    let inner = text.strip_prefix(quote)?.strip_suffix(quote).filter(|_| node.kind() == "string" && text.len() >= 2)?;
+    if quote == '"' && inner.contains(['&', '%']) || !inner.is_ascii() {
+        return None;
+    }
+    Some(inner.replace(&format!("{quote}{quote}"), &quote.to_string()))
+}
+
+/// Returns the lower-case names of the variables that a data set can have, or nothing when it or a data set that it
+/// is made from is neither a known SASHELP data set nor created in the workspace by a complete step or query. Every
+/// name that occurs in such a step or query counts as a variable.
+fn known_columns(workspace: &Workspace, document: &Document, name: &str, depth: usize) -> Option<HashSet<String>> {
+    if let Some(columns) = builtins::sashelp_columns(name) {
+        return Some(columns.iter().map(|column| column.to_ascii_lowercase()).collect());
+    }
+    // A data set that is made from itself has no known first version.
+    if depth > 32 {
+        return None;
+    }
+    let mut tables = files(workspace, document).flat_map(|file| file.tables.iter()).filter(|table| table.name == name);
+    let mut columns = HashSet::new();
+    let mut created = false;
+    tables.try_for_each(|table| {
+        created = true;
+        if !table.complete {
+            return None;
+        }
+        columns.extend(table.names.iter().cloned());
+        for source in &table.sources {
+            columns.extend(known_columns(workspace, document, &source.name, depth + 1)?);
+        }
+        Some(())
+    })?;
+    created.then_some(columns)
+}
+
+/// SAS028.
+fn identical_branches(document: &Document, statement: Node, found: &mut Vec<Finding>) {
+    let (Some(then), Some(alternative)) =
+        (statement.child_by_field_name("consequence"), statement.child_by_field_name("alternative"))
+    else {
+        return;
+    };
+    let Some(otherwise) = alternative.child_by_field_name("body") else { return };
+    if otherwise.kind() == "if_statement" || statement.has_error() {
+        return;
+    }
+    let same = action_tokens(document, then).is_some_and(|tokens| action_tokens(document, otherwise) == Some(tokens));
+    if same && let Some(word) = alternative.child(0) {
+        found.push(Finding::new(
+            "SAS028",
+            document.node_range(word),
+            "The THEN and ELSE actions of this IF statement are the same",
+            "Correct the action that is wrong, or keep one action without the IF statement.",
+        ));
+    }
+}
+
+/// Returns the tokens of the action of an IF statement without comments, with letters outside quoted strings in lower
+/// case. An empty action gives nothing, and so does one with a macro node or with `&` or `%` before a letter or `_`
+/// outside single-quoted strings.
+fn action_tokens(document: &Document, action: Node) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut stack = vec![action];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            kind if kind.starts_with("macro_") => return None,
+            "comment" => {}
+            "string" => tokens.push(document.node_text(node).to_string()),
+            _ if node.child_count() == 0 => tokens.push(lower(document, node)),
+            _ => {
+                let mut cursor = node.walk();
+                let children: Vec<Node> = node.children(&mut cursor).collect();
+                stack.extend(children.into_iter().rev());
+            }
+        }
+    }
+    let empty = tokens.iter().all(|token| matches!(token.as_str(), "do" | "end" | ";"));
+    // The macro processor resolves `&name` and `%name` outside single-quoted strings.
+    let macro_text = |token: &String| {
+        !token.starts_with('\'')
+            && token
+                .as_bytes()
+                .windows(2)
+                .any(|pair| matches!(pair[0], b'&' | b'%') && (pair[1].is_ascii_alphabetic() || pair[1] == b'_'))
+    };
+    (!empty && !tokens.iter().any(macro_text)).then_some(tokens)
 }
 
 /// Returns the number of data sets that a MERGE statement reads, counting a data set list as two.
@@ -590,7 +870,7 @@ fn proc_sort(document: &Document, step: Node, found: &mut Vec<Finding>) {
             || node.kind() == "generic_statement"
                 && node.child_by_field_name("name").is_some_and(|name| lower(document, name) == "key")
     });
-    if !sorted && !generates_statements(document, step) {
+    if !sorted && generators(document, step).is_empty() {
         found.push(Finding::new(
             "SAS010",
             document.node_range(name),
@@ -754,6 +1034,60 @@ fn open_destinations(document: &Document, scan: &mut Scan) {
     }
 }
 
+/// The characters that look like SAS syntax or cannot be seen, with their Unicode names and true for those that are
+/// also reported inside quoted strings.
+const LOOKALIKES: [(char, &str, bool); 22] = [
+    ('\u{2018}', "LEFT SINGLE QUOTATION MARK", false),
+    ('\u{2019}', "RIGHT SINGLE QUOTATION MARK", false),
+    ('\u{201C}', "LEFT DOUBLE QUOTATION MARK", false),
+    ('\u{201D}', "RIGHT DOUBLE QUOTATION MARK", false),
+    ('\u{2013}', "EN DASH", false),
+    ('\u{2014}', "EM DASH", false),
+    ('\u{2212}', "MINUS SIGN", false),
+    ('\u{00A0}', "NO-BREAK SPACE", false),
+    ('\u{200B}', "ZERO WIDTH SPACE", true),
+    ('\u{200C}', "ZERO WIDTH NON-JOINER", true),
+    ('\u{200D}', "ZERO WIDTH JOINER", true),
+    ('\u{2060}', "WORD JOINER", true),
+    ('\u{FEFF}', "ZERO WIDTH NO-BREAK SPACE", true),
+    ('\u{202A}', "LEFT-TO-RIGHT EMBEDDING", true),
+    ('\u{202B}', "RIGHT-TO-LEFT EMBEDDING", true),
+    ('\u{202C}', "POP DIRECTIONAL FORMATTING", true),
+    ('\u{202D}', "LEFT-TO-RIGHT OVERRIDE", true),
+    ('\u{202E}', "RIGHT-TO-LEFT OVERRIDE", true),
+    ('\u{2066}', "LEFT-TO-RIGHT ISOLATE", true),
+    ('\u{2067}', "RIGHT-TO-LEFT ISOLATE", true),
+    ('\u{2068}', "FIRST STRONG ISOLATE", true),
+    ('\u{2069}', "POP DIRECTIONAL ISOLATE", true),
+];
+
+/// SAS030, from the position of each character outside ASCII and whether it is inside a quoted string.
+pub(super) fn lookalike_characters(document: &Document, characters: &[(usize, bool)], found: &mut Vec<Finding>) {
+    for &(at, in_string) in characters {
+        let Some(character) = document.text[at..].chars().next() else { continue };
+        let Some((_, name, in_strings)) = LOOKALIKES.iter().find(|(lookalike, _, _)| *lookalike == character) else {
+            continue;
+        };
+        // A byte order mark at the start of the file is not text.
+        if at == 0 && character == '\u{FEFF}' || in_string && !in_strings {
+            continue;
+        }
+        let name = format!("U+{:04X} {name}", character as u32);
+        let (message, hint) = if in_string {
+            (
+                format!("{name} is invisible in this string"),
+                "Remove the character, or write it with a hex constant when it is intended.",
+            )
+        } else {
+            (
+                format!("{name} is not SAS syntax"),
+                "Replace it with the ASCII character it looks like, such as \" ' - or a space.",
+            )
+        };
+        found.push(Finding::new("SAS030", document.range(at..at + character.len_utf8()), message, hint));
+    }
+}
+
 /// Returns each file that a `%INCLUDE` statement names with a relative path, and the places where it is looked for.
 fn included<'a>(
     workspace: &Workspace,
@@ -776,6 +1110,7 @@ fn included<'a>(
                 || inner.contains(['&', '%'])
                 || path.has_root()
                 || matches!(path.components().next(), Some(Component::Prefix(_)))
+                || is_windows_absolute(inner)
             {
                 return None;
             }
@@ -784,6 +1119,14 @@ fn included<'a>(
             Some((file, inner, candidates))
         })
         .collect()
+}
+
+/// Returns true for a path that starts with a drive letter and a colon or with a backslash. Such a path is absolute on
+/// Windows, and the server treats it as absolute on every system, because a program can be edited on one system and
+/// run on another.
+fn is_windows_absolute(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.first() == Some(&b'\\') || bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 /// Returns true when an included file is missing, which means that it can be looked for inside the roots and is in

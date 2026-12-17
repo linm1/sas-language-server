@@ -151,11 +151,25 @@ fn places_code_in_a_context_and_reports_only_what_is_in_the_code() {
 
 #[test]
 fn includes_information_only_when_asked_and_rejects_other_arguments() {
-    let mut mcp = Mcp::start("info", &[("a.sas", "%put &nowhere;\n")]);
-    assert_eq!(places(&mcp.ok("validate_sas", json!({ "file": "a.sas" }))), []);
-    let result = mcp.ok("validate_sas", json!({ "file": "a.sas", "include_info": true }));
-    assert_eq!(places(&result), [place("SAS006", 1, 7)]);
-    assert_eq!(result["summary"]["info"], 1);
+    let files = [("a.sas", "%put &nowhere;\n"), ("hint.sas", "%macro m; %local unused; %mend m;\n")];
+    let mut mcp = Mcp::start("info", &files);
+    // SAS006 is a warning, so it is reported with and without `include_info`.
+    for arguments in [json!({ "file": "a.sas" }), json!({ "file": "a.sas", "include_info": true })] {
+        let result = mcp.ok("validate_sas", arguments.clone());
+        assert_eq!(places(&result), [place("SAS006", 1, 7)], "{arguments}");
+        assert_eq!(result["findings"][0]["severity"], "warning");
+        assert_eq!(
+            (result["findings"][0]["end_line"].as_u64(), result["findings"][0]["end_column"].as_u64()),
+            (Some(1), Some(14))
+        );
+        assert_eq!(result["summary"], json!({ "errors": 0, "warnings": 1, "info": 0 }), "{arguments}");
+        assert_eq!(result["valid"], true);
+    }
+    // SAS007 is a hint, which only `include_info` adds.
+    assert_eq!(places(&mcp.ok("validate_sas", json!({ "file": "hint.sas" }))), []);
+    let result = mcp.ok("validate_sas", json!({ "file": "hint.sas", "include_info": true }));
+    assert_eq!(result["findings"].as_array().unwrap().len(), 1, "{result}");
+    assert_eq!(result["findings"][0]["rule"], "SAS007");
     for arguments in [
         json!({}),
         json!({ "file": "a.sas", "code": "x" }),
@@ -285,7 +299,7 @@ fn an_autocall_folder_outside_the_roots_gives_macro_definitions_only() {
     let base = tree("autocall-outside", &[("root/calls.sas", calls), ("autocall/secret_macro.sas", SECRET)]);
     let settings = json!({ "autocall": [base.join("autocall")] }).to_string();
     let mut mcp = Mcp::serve(base.clone(), &[base.join("root")], Some(&settings));
-    let result = mcp.ok("validate_sas", json!({ "file": "calls.sas", "include_info": true }));
+    let result = mcp.ok("validate_sas", json!({ "file": "calls.sas" }));
     assert_eq!(places(&result), [place("SAS027", 1, 15), place("SAS006", 2, 7)], "{result}");
     assert_eq!(mcp.ok("find_symbol", json!({ "query": "secret" })), json!([]));
     assert_eq!(mcp.ok("find_symbol", json!({ "file": "calls.sas", "line": 1, "column": 3 })), json!([]));

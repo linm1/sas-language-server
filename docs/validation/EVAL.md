@@ -17,9 +17,11 @@ python scripts/bench_validate.py <baseline binary> <new binary> <workspace dir> 
 
 - `clinical_eval` writes `target/clinical-eval.json`: every seed with its class, file, line, anchors, mutated line, new
   findings and whether it was detected.
-- `external_sweep` (part of the same test file, not ignored: 378 files, 1.7 MB) runs `check --fail-on error` on every
-  `.sas` file under `../tree-sitter-sas/test/fixtures` (or `TREE_SITTER_SAS_DIR`). It asserts exit code 0 or 1, the JSON
-  shape and that every file is listed. It asserts nothing about findings; audit `target/external-sweep.json`.
+- `external_sweep` (part of the same test file, not ignored) runs `check --fail-on error` on every `.sas` file under
+  `tests/fixtures/grammar`, which are the 22 committed probe programs and, when it is checked out, the 356 files of the
+  external corpus. `TREE_SITTER_SAS_DIR` names a tree-sitter-sas repository whose `test/fixtures` is swept instead. It
+  asserts exit code 0 or 1, the JSON shape and that every file is listed. It asserts nothing about findings; audit
+  `target/external-sweep.json`.
 - The benchmark needs Python 3, standard library only. Build both binaries with `--release`. The baseline is a build
   from before the validator. The target file is relative to the workspace or absolute inside it. It reports median and
   p95 (nearest rank; with 5 cold runs, p95 is the slowest run). Cold MCP time runs from process start to the first
@@ -45,7 +47,11 @@ programs, one defect each, marked `/*@class*/` on the defect line.
   counts against precision.
 - "Covered" means the accepted set of the seed is not empty. A site is a gap when the contract lets the rule skip it:
   a step holding a macro call, `%IF` or `%DO` (for `sort_without_by`, `merge_without_by`, `first_last_not_in_by` and
-  `data_do_without_end`).
+  `data_do_without_end`). For `merge_without_by` and `first_last_not_in_by` a step is not a gap when its only macro code is calls of corpus macros
+  whose bodies hold no word `by`, no `%include` and no call of a macro other than those of SAS, and whose arguments
+  hold no `&`, `%` or word `by`, because the contract does not let SAS021 and SAS022 skip such a step.
+  An `undefined_macro_var` seed is a gap when its clean file has a SAS001, SAS002, SAS003 or SAS008 finding (the files
+  of `KNOWN_GRAMMAR_GAPS`), because the contract does not report SAS006 in such a file.
 - Mutants of files that define macros replace the file and are checked alone, so the workspace keeps one definition of
   each macro. Other mutants are siblings of their original in a copy of the study.
 - The static classes are scored in two groups. The syntax classes (`missing_semicolon`, `unbalanced_paren`,
@@ -56,6 +62,9 @@ programs, one defect each, marked `/*@class*/` on the defect line.
 - Asserted for the clean study: no error or warning except the findings listed in `KNOWN_GRAMMAR_GAPS` of
   `tests/clinical_eval.rs`. Each of them is valid SAS that the grammar does not parse, and each needs a change in
   tree-sitter-sas. A new finding on a clean file fails the test.
+- Asserted for the clean study by `clinical_clean_study_has_no_undefined_macro_variable_or_macro`: no SAS006 and no
+  SAS026 finding at any severity. 33 macro variables of the study are created by a corpus macro from a parameter, as
+  `%m_count(data=adam.adsl, mvar=n1);` and `%m_trtmeta(prefix=bign);`, and the calls define them.
 
 ## Catalogue
 
@@ -83,11 +92,14 @@ Static: decidable from the source text. Runtime: needs the data or a SAS session
 | ods_not_closed | static | drop the last close of a destination opened with FILE=; anchor at the open | SAS023 |
 | include_missing_file | static | misspell each literal `%include` path | SAS024 |
 | misspelled_keyword_param | static | misspell each keyword of each call of a corpus macro | SAS027 |
-| undefined_macro_var | static | misspell a defined `&var`, once per statement | none (SAS006 is info) |
-| undefined_macro_call | static | misspell each macro call | none (SAS026 is info) |
+| undefined_macro_var | static | misspell a defined `&var`, once per statement | SAS006 |
+| undefined_macro_call | static | misspell each macro call | SAS026 |
 | goto_missing_label | static | misspell each `goto`/`link` target | SAS005 |
 | data_do_without_end | static | drop each `end` of `do`/`select` | SAS002, SAS001 |
 | misspelled_function | static | misspell each function call | none |
+| identical_branches | static | replace the ELSE action of a DATA step IF-THEN/ELSE by its THEN action, when both are one statement on one line, neither is a DO group or an IF statement and neither holds `&` or `%`. Anchor at the `else` | SAS028 |
+| first_assignment_truncation | static | after the DATA statement, on its line, insert `if 0 then v = "x";` for each variable `v` that a later statement assigns a quoted constant of two or more characters, when the step has no macro code, no LENGTH= option and no LENGTH, ATTRIB, FORMAT, INFORMAT, ARRAY, RETAIN or INPUT statement naming `v`, `v` is not on the DATA statement and no double-quoted constant assigned to `v` holds `&` or `%`. Anchor at each longer constant. The corpus has few such steps, so hand-written seeds add the rest | SAS029 |
+| lookalike_character | static | insert U+200B, U+2060, U+FEFF or U+202E after the first character of the first string of each step that has two or more characters, no quote, `&` or `%`, no suffix, and is not in a statement with a path, `%`, `&`, ODS or SYMPUT/SYMGET. Hand-written seeds for characters outside strings, which are also syntax errors | SAS030, SAS001, SAS002 |
 | misspelled_variable | runtime | misspell the first name of each `keep` | none |
 | missing_input_dataset | runtime | misspell each permanent input data set | none |
 | type_mismatch | runtime | compare a character value with a number | none |

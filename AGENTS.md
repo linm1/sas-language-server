@@ -4,16 +4,16 @@ This repository contains a language server for SAS, DS2 and CASL and its VS Code
 
 ## The grammar repository
 
-The server parses with the grammars of [tree-sitter-sas](https://github.com/ThomasThelen/tree-sitter-sas-lang). `Cargo.toml` declares them as path dependencies on `../tree-sitter-sas` with a version, so a local checkout of that repository next to this one is used for development and the published crates are used by `cargo publish`.
+The server parses with the grammars of [tree-sitter-sas-lang](https://crates.io/crates/tree-sitter-sas-lang), `tree-sitter-ds2` and `tree-sitter-casl`. `Cargo.toml` declares them as crates.io dependencies at 0.1.0, and `rust-toolchain.toml` pins the Rust version that tree-sitter 0.27 needs.
 
 - The server refers to node types and fields of the grammars by name. A name that the grammar no longer has makes the server stop finding the node without a compile error. `src/node-types.json` of each grammar lists the names, and `AGENTS.md` of tree-sitter-sas describes the trees.
 - The SAS highlights and folds queries are the `HIGHLIGHTS_QUERY` and `FOLDS_QUERY` constants of `tree-sitter-sas-lang`, and the DS2 and CASL queries are the constants of `tree-sitter-ds2` and `tree-sitter-casl`.
-- `tests/corpus.rs` and `tests/incremental.rs` read the probe programs and the external corpus from `test/fixtures` of tree-sitter-sas. `cargo xtask fetch` in tree-sitter-sas checks out the external corpus, and `TREE_SITTER_SAS_DIR` names another location of the repository.
-- A change that needs a grammar change is made in tree-sitter-sas first.
+- `tests/corpus.rs`, `tests/incremental.rs`, `tests/fast_path.rs` and the `external_sweep` test of `tests/clinical_eval.rs` read the probe programs in `tests/fixtures/grammar/probes`, which are committed, and the external corpus in `tests/fixtures/grammar/external`, which is checked out and ignored by git. The tests skip a missing corpus, and `tests/incremental.rs` then asserts a lower minimum of compared edits. `tests/fixtures/grammar/README.md` shows how to check out the pinned commits of `sources.txt`, and `TREE_SITTER_SAS_DIR` names a tree-sitter-sas repository whose `test/fixtures` is read instead.
+- A change that needs a grammar change is made in the grammar crates first, and `Cargo.toml` then takes their new version.
 
 ## Checks
 
-These commands are run before a change is complete. CI runs the same checks with tree-sitter-sas checked out at `main`.
+These commands are run before a change is complete. CI runs the same checks with the external corpus checked out.
 
 ```sh
 cargo test

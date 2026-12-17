@@ -100,14 +100,13 @@ fn runs_every_feature_on_the_corpus() {
     }
 }
 
-/// Returns the `test/fixtures` directory of the tree-sitter-sas repository, which contains the probe programs and the
-/// external corpus. The repository is the directory in `TREE_SITTER_SAS_DIR`, or `../tree-sitter-sas` next to this
-/// repository.
+/// Returns the directory of the probe programs and, when it is checked out, the external corpus. It is
+/// `tests/fixtures/grammar` of this repository, or `test/fixtures` of the tree-sitter-sas repository that
+/// `TREE_SITTER_SAS_DIR` names.
 fn grammar_fixtures() -> PathBuf {
-    let repository = std::env::var_os("TREE_SITTER_SAS_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../tree-sitter-sas"));
-    let fixtures = repository.join("test/fixtures");
+    let fixtures = std::env::var_os("TREE_SITTER_SAS_DIR")
+        .map(|repository| PathBuf::from(repository).join("test/fixtures"))
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/grammar"));
     assert!(
         fixtures.is_dir(),
         "{} does not exist. Set TREE_SITTER_SAS_DIR to the tree-sitter-sas repository",

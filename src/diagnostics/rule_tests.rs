@@ -91,6 +91,7 @@ fn sas001_to_sas005_existing_checks() {
 #[test]
 fn sas006_and_sas007_existing_checks() {
     assert_eq!(count("%put &missing;\n", "SAS006"), 1);
+    assert_eq!(found("%put &missing;\n", "SAS006")[0].severity(), lsp_types::DiagnosticSeverity::WARNING);
     assert!(found_in(&["%let missing = 1;\n"], "%put &missing;\n", "SAS006").is_empty());
     assert_eq!(count("%macro m; %local unused; %mend;\n", "SAS007"), 1);
 }
@@ -351,6 +352,7 @@ fn sas025_reference_in_single_quotes() {
 #[test]
 fn sas026_undefined_macros() {
     assert_eq!(at("%let x = 1;\n%nothere(a)\n", "SAS026"), [(2, 1)]);
+    assert_eq!(found("%nothere(a)\n", "SAS026")[0].severity(), lsp_types::DiagnosticSeverity::WARNING);
     assert!(found_in(&["%macro nothere; %mend;\n"], "%NotHere\n", "SAS026").is_empty());
     none(
         &[

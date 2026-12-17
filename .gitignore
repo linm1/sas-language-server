@@ -3,3 +3,6 @@ target/
 
 # macOS folder metadata
 .DS_Store
+
+# External corpus of the grammar tests, which is checked out and not committed
+tests/fixtures/grammar/external/

@@ -115,15 +115,38 @@ fn exits_with_2_for_a_usage_error_or_a_file_that_it_cannot_read() {
 }
 
 #[test]
-fn resolves_macros_of_other_files_and_leaves_out_info_unless_asked() {
+fn resolves_macros_of_other_files_and_reports_an_undefined_macro_as_a_warning() {
     let (base, root) = fixtures("workspace");
     fs::write(root.join("macros.sas"), "%macro report(ds); %mend report;\n").unwrap();
     fs::write(root.join("call.sas"), "%report(dat=a)\n%nowhere(1)\n").unwrap();
-    let (_, stdout, _) = run(&root, &["check", "call.sas"], "");
+    let (code, stdout, _) = run(&root, &["check", "call.sas"], "");
+    assert_eq!(code, 1, "{stdout}");
     assert!(stdout.contains("SAS027"), "{stdout}");
-    assert!(!stdout.contains("SAS026"), "{stdout}");
+    assert!(stdout.contains("call.sas:2:1: warning SAS026 "), "{stdout}");
     let (_, stdout, _) = run(&root, &["check", "--include-info", "call.sas"], "");
-    assert!(stdout.contains("call.sas:2:1: info SAS026 "), "{stdout}");
+    assert!(stdout.contains("call.sas:2:1: warning SAS026 "), "{stdout}");
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn reports_an_undefined_macro_variable_as_a_warning_unless_the_setting_turns_it_off() {
+    let (base, root) = fixtures("macro-variable");
+    fs::write(root.join("vars.sas"), "/* é😀 */ %put &nowhere;\n").unwrap();
+    let (code, stdout, _) = run(&root, &["check", "vars.sas"], "");
+    // `/* é😀 */ %put &` is 16 UTF-16 code units, so `nowhere` starts in column 17.
+    assert_eq!((code, stdout.lines().count()), (1, 1), "{stdout}");
+    assert!(stdout.starts_with("vars.sas:1:17: warning SAS006 "), "{stdout}");
+    let (_, stdout, _) = run(&root, &["check", "--format", "json", "vars.sas"], "");
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    let finding = &report["files"][0]["findings"][0];
+    assert_eq!((finding["rule"].as_str(), finding["severity"].as_str()), (Some("SAS006"), Some("warning")));
+    assert_eq!((finding["line"].as_u64(), finding["column"].as_u64()), (Some(1), Some(17)));
+    assert_eq!((finding["end_line"].as_u64(), finding["end_column"].as_u64()), (Some(1), Some(24)));
+    assert_eq!(report["summary"], json!({ "errors": 0, "warnings": 1, "info": 0 }));
+    let off = json!({ "diagnostics": { "undefinedMacroVariables": false } }).to_string();
+    for arguments in [vec!["check", "vars.sas"], vec!["check", "--include-info", "vars.sas"]] {
+        assert_eq!(run_with(&root, &arguments, "", Some(&off)), silent(), "{arguments:?}");
+    }
     fs::remove_dir_all(base).unwrap();
 }
 
@@ -321,8 +344,8 @@ fn an_autocall_folder_outside_the_roots_gives_macros_only() {
     fs::write(autocall.join("outmac.sas"), "%global outside_var;\n%macro outmac(p); %mend;\n").unwrap();
     fs::write(root.join("call.sas"), "%outmac(q=1)\n%put &outside_var;\n").unwrap();
     let settings = json!({ "autocall": [autocall] }).to_string();
-    let (_, stdout, _) = run_with(&root, &["check", "--include-info", "call.sas"], "", Some(&settings));
-    assert!(stdout.contains("SAS027") && stdout.contains("call.sas:2:7: info SAS006 "), "{stdout}");
+    let (_, stdout, _) = run_with(&root, &["check", "call.sas"], "", Some(&settings));
+    assert!(stdout.contains("SAS027") && stdout.contains("call.sas:2:7: warning SAS006 "), "{stdout}");
     assert!(!stdout.contains("SAS026"), "{stdout}");
     fs::remove_dir_all(base).unwrap();
 }

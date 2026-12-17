@@ -318,8 +318,7 @@ impl Session {
             Some(cached) => cached.document,
             None => document(&key.0, content)?,
         };
-        let asks =
-            known.unwrap_or_else(|| !diagnostics::questions(self.settings(), &document, include_info).is_empty());
+        let asks = known.unwrap_or_else(|| !diagnostics::questions(self.settings(), &document).is_empty());
         if asks && !refreshed {
             self.refresh_validator();
         }
