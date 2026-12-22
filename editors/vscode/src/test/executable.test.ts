@@ -88,7 +88,7 @@ suite('executable', () => {
       assert.strictEqual(commandIn(directory), server);
     }));
 
-  test('makes an included server without execute bits executable on Linux and macOS', () =>
+  test('makes an included server without execute bits executable except on Windows', () =>
     withDirectory((directory) => {
       const server = writeIncludedServer(directory);
       fs.chmodSync(server, 0o644);

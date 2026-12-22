@@ -6,10 +6,10 @@ on:
   workflow_dispatch:
 
 # A tag pushes a GitHub Release. A manual run only uploads the files as the artifact release-files. The release holds
-# executables for Windows x64, Linux x64 and arm64, and macOS arm64 and x64. Each executable is built on a runner of
-# its own architecture and is shipped as an archive and as a platform VS Code extension that is packed on that runner.
-# The release also holds SHA256SUMS.txt. The grammar crates come from crates.io, so one checkout of this repository is
-# enough. The Rust toolchain is the version that rust-toolchain.toml pins.
+# executables for Windows x64, Linux x64 and Linux arm64. Each executable is built on a runner of its own architecture
+# and is shipped as an archive and as a platform VS Code extension that is packed on that runner. The release also
+# holds SHA256SUMS.txt. The grammar crates come from crates.io, so one checkout of this repository is enough. The Rust
+# toolchain is the version that rust-toolchain.toml pins.
 permissions:
   contents: read
 
@@ -61,16 +61,6 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             vsix: linux-arm64
-            exe: sas-language-server
-            archive: tar.gz
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            vsix: darwin-arm64
-            exe: sas-language-server
-            archive: tar.gz
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            vsix: darwin-x64
             exe: sas-language-server
             archive: tar.gz
     runs-on: ${{ matrix.os }}
@@ -156,9 +146,6 @@ jobs:
 
       - name: Archive the executable
         shell: bash
-        env:
-          # Keeps the tar of macOS from adding a file of extended attributes to the archive.
-          COPYFILE_DISABLE: 1
         run: |
           mkdir -p dist
           cd target/${{ matrix.target }}/release
@@ -256,8 +243,8 @@ jobs:
           archives=$(ls -1 *.zip *.tar.gz 2>/dev/null | wc -l)
           extensions=$(ls -1 *.vsix 2>/dev/null | wc -l)
           ls -l
-          if [ "$archives" -ne 5 ] || [ "$extensions" -ne 5 ]; then
-            echo "::error::Expected 5 archives and 5 .vsix files, found $archives and $extensions."
+          if [ "$archives" -ne 3 ] || [ "$extensions" -ne 3 ]; then
+            echo "::error::Expected 3 archives and 3 .vsix files, found $archives and $extensions."
             exit 1
           fi
 
