@@ -14,7 +14,7 @@ cargo install --path .             # installs sas-language-server into ~/.cargo/
 cargo test
 ```
 
-A tag that starts with `v` runs `.github/workflows/release.yml`, which runs the tests of `.github/workflows/ci.yml` on Linux and Windows and then builds the server for x86_64 Windows, with the C runtime linked statically, and for x86_64 Linux with musl, so the Linux executable is static. The tag must equal the versions of `Cargo.toml` and `editors/vscode/package.json`. The GitHub release holds one archive per platform, a VS Code extension for `win32-x64` and one for `linux-x64` that each contain the server, and `SHA256SUMS.txt`. The files are not signed. A manual run of the workflow builds the same files as the artifact `release-files` and publishes no release.
+A tag that starts with `v` runs `.github/workflows/release.yml`, which runs the tests of `.github/workflows/ci.yml` on Linux, Windows and macOS and then builds the server on a runner of each architecture. It builds for x86_64 Windows with the C runtime linked statically, for x86_64 and arm64 Linux with musl, so the Linux executables are static, and for arm64 and x86_64 macOS. Each executable runs the smoke test `scripts/smoke_test.py` before and after it is packaged. The tag must equal the versions of `Cargo.toml` and `editors/vscode/package.json`. The GitHub release holds one archive per platform, a VS Code extension for each of `win32-x64`, `linux-x64`, `linux-arm64`, `darwin-arm64` and `darwin-x64` that contains the server, and `SHA256SUMS.txt`. The files are not signed. A manual run of the workflow builds the same files as the artifact `release-files` and publishes no release.
 
 `sas-language-server --version` prints the version and `--help` prints the usage text. Without `--mcp` the server speaks the Language Server Protocol, and `--stdio` is accepted for clients that pass it. `--mcp` and `--root <dir>` start the MCP server of [Agent mode](#agent-mode), and `check` [checks files](#checking-files).
 
@@ -306,6 +306,7 @@ The hook configuration files are `.claude/settings.json`, `.codex/hooks.json`, `
 | `src/formatting.rs` | the formatter |
 | `src/builtins.rs` | names and descriptions of built-in functions, CALL routines, procedures, statements, macro language elements, automatic macro variables and formats |
 | `tests/protocol.rs` | a session of requests on an in-memory connection |
+| `scripts/smoke_test.py` | the version and one language server session of a built executable |
 | `tests/check_cli.rs` | the `check` command and the hook input of each agent |
 | `tests/corpus.rs` | every feature at many positions of the probe programs and, when it is checked out, the external corpus, with UTF-8 and UTF-16 positions |
 | `tests/incremental.rs` | random edits through incremental parsing, compared with fresh parses |
