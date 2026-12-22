@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from urllib.parse import unquote, urlsplit
 
 VERSION_TIMEOUT = 20
@@ -84,6 +85,9 @@ class Server:
         check(len(body) == int(length), f"a message ends after {len(body)} of {int(length)} bytes")
         message = json.loads(body.decode())
         check(isinstance(message, dict) and message.get("jsonrpc") == "2.0", f"not JSON-RPC 2.0: {body[:200]!r}")
+        # A request or notification has a method. A response has an id and either a result or an error.
+        is_response = "id" in message and ("result" in message) != ("error" in message)
+        check(isinstance(message.get("method"), str) or is_response, f"not an LSP message: {body[:200]!r}")
         return message
 
     def wait_for(self, matches, what):
@@ -99,8 +103,8 @@ class Server:
     def request(self, number, method, **params):
         self.send(id=number, method=method, **params)
         response = self.wait_for(lambda message: "method" not in message, f"the response to {method}")
-        check(response.get("id") == number, f"{method} got the response of another request: {response}")
-        check("error" not in response and "result" in response, f"{method} failed: {response}")
+        check(type(response["id"]) is int and response["id"] == number, f"{method} got the response of another request: {response}")
+        check("result" in response, f"{method} failed: {response}")
         return response["result"]
 
 
@@ -135,7 +139,7 @@ def run_session(server, version, workspace):
     capabilities = result["capabilities"]
     check(capabilities.get("textDocumentSync") == 2, f"textDocumentSync is not incremental: {capabilities}")
     check(capabilities.get("hoverProvider") is True, "hoverProvider is missing")
-    check("completionProvider" in capabilities, "completionProvider is missing")
+    check(isinstance(capabilities.get("completionProvider"), dict), "completionProvider is missing")
     check(capabilities.get("definitionProvider") is True, "definitionProvider is missing")
     check(capabilities.get("positionEncoding") == "utf-16", f"positionEncoding is not utf-16: {capabilities}")
 
@@ -147,7 +151,9 @@ def run_session(server, version, workspace):
     document = {"uri": main.as_uri(), "languageId": "sas", "version": 1, "text": text}
     server.send(method="textDocument/didOpen", params={"textDocument": document})
     position = {"textDocument": {"uri": main.as_uri()}, "position": {"line": 2, "character": 2}}
-    locations = server.request(2, "textDocument/definition", params=position)
+    # The server can report the end of indexing before it applies the last indexed files. The watchdog ends the loop.
+    while (locations := server.request(2, "textDocument/definition", params=position)) is None:
+        time.sleep(0.05)
     check(isinstance(locations, list) and len(locations) == 1, f"expected one definition: {locations}")
     check(os.path.samefile(uri_path(locations[0]["uri"]), macros), f"wrong file: {locations[0]['uri']}")
     check(locations[0]["range"]["start"]["line"] == 2, f"wrong line: {locations[0]['range']}")
@@ -155,7 +161,7 @@ def run_session(server, version, workspace):
     result = server.request(3, "shutdown")
     check(result is None, f"shutdown returned {result}")
     server.send(method="exit")
-    server.process.stdin.close()
+    # Standard input stays open, so the server has to end because of the exit notification.
     while server.receive() is not None:
         pass
     code = server.process.wait(SESSION_TIMEOUT)
