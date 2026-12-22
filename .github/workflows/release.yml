@@ -36,10 +36,11 @@ jobs:
   test:
     uses: ./.github/workflows/ci.yml
 
-  # The build runs when the version job is skipped, which is the case for a manual run, and not when it failed.
+  # The build runs when the version job is skipped, which is the case for a manual run. The results are compared by
+  # name because failure() is false for a job that was cancelled, for example when no runner was available for it.
   build:
     needs: [version, test]
-    if: ${{ !cancelled() && !failure() }}
+    if: ${{ !cancelled() && needs.test.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.version.result) }}
     strategy:
       fail-fast: false
       matrix:
@@ -219,11 +220,11 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # A job is skipped when a job that it needs through another job was skipped, so publish repeats the condition of
-  # build. A failed build row still stops it.
+  # Without a condition, publish is skipped when the version job was skipped. A build row that failed or was cancelled
+  # makes the result of build differ from success and stops publish.
   publish:
     needs: build
-    if: ${{ !cancelled() && !failure() }}
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
