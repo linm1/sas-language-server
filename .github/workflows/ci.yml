@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -42,12 +42,23 @@ jobs:
       - name: Tests
         run: cargo test --locked
 
-      # The lints and the formatting do not depend on the platform, so they run on Linux only.
-      - name: Lints and formatting
-        if: runner.os == 'Linux'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Smoke test of the executable
+        shell: bash
         run: |
-          cargo clippy --locked --all-targets -- --deny warnings
-          cargo fmt --check
+          crate=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "sas-language-server") | .version' | tr -d '\r')
+          python scripts/smoke_test.py "target/debug/sas-language-server${{ runner.os == 'Windows' && '.exe' || '' }}" --version "$crate"
+
+      - name: Lints
+        run: cargo clippy --locked --all-targets -- --deny warnings
+
+      # The formatting does not depend on the platform, so it is checked on Linux only.
+      - name: Formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --check
 
   vscode:
     runs-on: ubuntu-latest
