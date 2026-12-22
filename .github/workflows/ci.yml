@@ -61,7 +61,14 @@ jobs:
         run: cargo fmt --check
 
   vscode:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
 
@@ -80,10 +87,16 @@ jobs:
           cargo build --locked
           node editors/vscode/scripts/copy-server.mjs
 
+      # The tests open a VS Code window, which needs a virtual display on Linux. The target of the .vsix file is the
+      # platform and architecture of the runner.
       - name: Compile, test and package the VS Code client extension
         working-directory: editors/vscode
         run: |
           npm ci --no-audit --no-fund
           npm run compile
-          xvfb-run -a npm test
-          npm run package -- --target linux-x64
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a npm test
+          else
+            npm test
+          fi
+          npm run package -- --target "$(node -p "process.platform + '-' + process.arch")"
