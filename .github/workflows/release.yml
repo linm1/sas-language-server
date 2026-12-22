@@ -36,11 +36,10 @@ jobs:
   test:
     uses: ./.github/workflows/ci.yml
 
-  # The build runs when the version job is skipped, which is the case for a manual run. The results are compared by
-  # name because failure() is false for a job that was cancelled, for example when no runner was available for it.
+  # The build runs when the version job is skipped, which is the case for a manual run, and not when it failed.
   build:
     needs: [version, test]
-    if: ${{ !cancelled() && needs.test.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.version.result) }}
+    if: ${{ !cancelled() && !failure() }}
     strategy:
       fail-fast: false
       matrix:
@@ -220,15 +219,30 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # Without a condition, publish is skipped when the version job was skipped. A build row that failed or was cancelled
-  # makes the result of build differ from success and stops publish.
+  # A job is skipped when a job that it needs through another job was skipped, so publish repeats the condition of
+  # build. A failed build row still stops it. The first step stops a release when a row was cancelled.
   publish:
     needs: build
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    if: ${{ !cancelled() && !failure() }}
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: write
     steps:
+      # GitHub cancels a matrix row that gets no runner and can still report the whole matrix as successful, so the
+      # result of each job is read. See https://github.com/orgs/community/discussions/211624.
+      - name: Every test and build job succeeded
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name != "version" and .name != "publish") | "\(.conclusion) \(.name)"')
+          echo "$jobs"
+          if grep -qv '^success ' <<< "$jobs"; then
+            echo "::error::A test or build job did not succeed."
+            exit 1
+          fi
+
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*

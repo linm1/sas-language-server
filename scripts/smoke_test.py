@@ -99,6 +99,7 @@ class Server:
                 self.send(id=message["id"], result=None)
             if matches(message):
                 return message
+            check("method" in message, f"a response to no request: {message}")
 
     def request(self, number, method, **params):
         self.send(id=number, method=method, **params)
@@ -162,8 +163,8 @@ def run_session(server, version, workspace):
     check(result is None, f"shutdown returned {result}")
     server.send(method="exit")
     # Standard input stays open, so the server has to end because of the exit notification.
-    while server.receive() is not None:
-        pass
+    while (message := server.receive()) is not None:
+        check("method" in message, f"a response to no request: {message}")
     code = server.process.wait(SESSION_TIMEOUT)
     check(code == 0, f"the server exited with {code}")
 
