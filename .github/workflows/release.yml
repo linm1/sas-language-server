@@ -217,16 +217,17 @@ jobs:
       contents: write
     steps:
       # GitHub cancels a matrix row that gets no runner and can still report the whole matrix as successful, so the
-      # result of each job is read. See https://github.com/orgs/community/discussions/211624.
-      - name: Every test and build job succeeded
+      # result of each job is read. See https://github.com/orgs/community/discussions/211624. Only a manual run skips
+      # the version job.
+      - name: Every earlier job succeeded
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
-            --jq '.jobs[] | select(.name != "version" and .name != "publish") | "\(.conclusion) \(.name)"')
+            --jq '.jobs[] | select(.name != "publish" and (.name != "version" or .conclusion != "skipped")) | "\(.conclusion) \(.name)"')
           echo "$jobs"
           if grep -qv '^success ' <<< "$jobs"; then
-            echo "::error::A test or build job did not succeed."
+            echo "::error::An earlier job did not succeed."
             exit 1
           fi
 
