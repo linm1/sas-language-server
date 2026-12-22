@@ -216,20 +216,18 @@ jobs:
       actions: read
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
       # GitHub cancels a matrix row that gets no runner and can still report the whole matrix as successful, so the
-      # result of each job is read. See https://github.com/orgs/community/discussions/211624. Only a manual run skips
-      # the version job.
+      # result of each job is read. See https://github.com/orgs/community/discussions/211624. The bash shell of GitHub
+      # sets pipefail, so a failed request also stops the release.
       - name: Every earlier job succeeded
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
-            --jq '.jobs[] | select(.name != "publish" and (.name != "version" or .conclusion != "skipped")) | "\(.conclusion) \(.name)"')
-          echo "$jobs"
-          if grep -qv '^success ' <<< "$jobs"; then
-            echo "::error::An earlier job did not succeed."
-            exit 1
-          fi
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" |
+            bash scripts/release_gate.sh
 
       - uses: actions/download-artifact@v4
         with:

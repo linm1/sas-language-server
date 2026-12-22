@@ -307,6 +307,7 @@ The hook configuration files are `.claude/settings.json`, `.codex/hooks.json`, `
 | `src/builtins.rs` | names and descriptions of built-in functions, CALL routines, procedures, statements, macro language elements, automatic macro variables and formats |
 | `tests/protocol.rs` | a session of requests on an in-memory connection |
 | `scripts/smoke_test.py` | the version and one language server session of a built executable |
+| `scripts/release_gate.sh` | the check that every job of a release run succeeded before it is published |
 | `tests/check_cli.rs` | the `check` command and the hook input of each agent |
 | `tests/corpus.rs` | every feature at many positions of the probe programs and, when it is checked out, the external corpus, with UTF-8 and UTF-16 positions |
 | `tests/incremental.rs` | random edits through incremental parsing, compared with fresh parses |

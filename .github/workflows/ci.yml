@@ -60,6 +60,11 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo fmt --check
 
+      # The publish job of release.yml runs on Linux only.
+      - name: Release gate
+        if: runner.os == 'Linux'
+        run: bash scripts/release_gate_test.sh
+
   vscode:
     strategy:
       fail-fast: false
