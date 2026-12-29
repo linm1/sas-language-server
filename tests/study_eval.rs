@@ -149,6 +149,7 @@ struct SpecInfo {
     datasets: BTreeMap<String, BTreeSet<String>>,
     dataset_librefs: BTreeMap<String, Option<BTreeSet<String>>>,
     codelists: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
+    variable_notes: BTreeMap<String, BTreeMap<String, Vec<String>>>,
 }
 
 impl Default for SpecInfo {
@@ -158,6 +159,7 @@ impl Default for SpecInfo {
             datasets: BTreeMap::new(),
             dataset_librefs: BTreeMap::new(),
             codelists: BTreeMap::new(),
+            variable_notes: BTreeMap::new(),
         }
     }
 }
@@ -486,7 +488,7 @@ fn resolve_variable_codelists(cl_field: &str, codelists: &serde_json::Map<String
     codes
 }
 
-/// Loads workbook datasets, per-dataset defining workbook librefs, variables and codelists through `spec_lookup`.
+/// Loads datasets, defining workbook librefs, variables, codelists and variable notes through `spec_lookup`.
 fn load_spec_info(bin: &Path, root: &Path, settings: &Value) -> SpecInfo {
     let mut info = SpecInfo { spec_enabled: diagnostics_spec_enabled(settings), ..SpecInfo::default() };
 
@@ -527,11 +529,19 @@ fn load_spec_info(bin: &Path, root: &Path, settings: &Value) -> SpecInfo {
         let body = &ds_res["structuredContent"]["result"];
         let mut vars = BTreeSet::new();
         let mut cl_map = BTreeMap::new();
+        let mut notes_map = BTreeMap::new();
         let codelists = body["codelists"].as_object();
         for var in body["variables"].as_array().into_iter().flatten() {
             let Some(vname) = var["name"].as_str() else { continue };
             let vupper = vname.to_ascii_uppercase();
             vars.insert(vupper.clone());
+            let notes: Vec<_> = ["derivation", "mapping"]
+                .into_iter()
+                .filter_map(|field| var[field].as_str().map(String::from))
+                .collect();
+            if !notes.is_empty() {
+                notes_map.insert(vupper.clone(), notes);
+            }
             if let Some(cl_field) = var["codelist"].as_str()
                 && let Some(cl_obj) = codelists
             {
@@ -542,6 +552,7 @@ fn load_spec_info(bin: &Path, root: &Path, settings: &Value) -> SpecInfo {
             }
         }
         info.datasets.insert(ds_upper.clone(), vars);
+        info.variable_notes.insert(ds_upper.clone(), notes_map);
         info.codelists.insert(ds_upper, cl_map);
     }
     info
@@ -1192,8 +1203,14 @@ fn seed_spec_variables(file: &str, text: &str, kinds: &[CharKind], spec: &SpecIn
     seeds
 }
 
-/// Finds workbook datasets that a program targets or spec-references and returns the union of codelists per variable.
-fn program_codelists(text: &str, kinds: &[CharKind], spec: &SpecInfo) -> BTreeMap<String, BTreeSet<String>> {
+#[derive(Default)]
+struct CodelistValues<'a> {
+    codes: BTreeSet<String>,
+    notes: Vec<&'a str>,
+}
+
+/// Finds workbook datasets that a program targets or spec-references and collects their codelists and notes.
+fn program_codelists<'a>(text: &str, kinds: &[CharKind], spec: &'a SpecInfo) -> BTreeMap<String, CodelistValues<'a>> {
     let bytes = text.as_bytes();
     let lets = collect_single_lets(text, kinds);
     let mut referenced = BTreeSet::new();
@@ -1355,23 +1372,29 @@ fn program_codelists(text: &str, kinds: &[CharKind], spec: &SpecInfo) -> BTreeMa
         stmt_start = stmt_end + 1;
     }
 
-    let mut union: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut union: BTreeMap<String, CodelistValues<'_>> = BTreeMap::new();
     for ds in referenced {
         if let Some(vars) = spec.codelists.get(&ds) {
             for (var, codes) in vars {
-                union.entry(var.clone()).or_default().extend(codes.iter().cloned());
+                union.entry(var.clone()).or_default().codes.extend(codes.iter().cloned());
+            }
+        }
+        if let Some(vars) = spec.variable_notes.get(&ds) {
+            for (var, notes) in vars {
+                union.entry(var.clone()).or_default().notes.extend(notes.iter().map(String::as_str));
             }
         }
     }
+    union.retain(|_, values| !values.codes.is_empty());
     union
 }
 
-fn mutate_quoted_code(raw_inner: &str, allowed_codes: &BTreeSet<String>) -> Option<String> {
+fn mutate_quoted_code(raw_inner: &str, allowed: &CodelistValues<'_>) -> Option<String> {
     if raw_inner.contains('\n') || raw_inner.contains('&') || raw_inner.contains('%') {
         return None;
     }
     let trimmed = raw_inner.trim_end();
-    if trimmed.is_empty() || !allowed_codes.contains(trimmed) {
+    if trimmed.is_empty() || !allowed.codes.contains(trimmed) {
         return None;
     }
     let bytes = raw_inner.as_bytes();
@@ -1385,7 +1408,11 @@ fn mutate_quoted_code(raw_inner: &str, allowed_codes: &BTreeSet<String>) -> Opti
         let mut out = bytes.to_vec();
         out[pos] = ch;
         let mutated = String::from_utf8(out).ok()?;
-        if !allowed_codes.contains(mutated.trim_end()) {
+        let value = mutated.trim_end();
+        let quoted = [format!("'{value}'"), format!("\"{value}\"")];
+        if !allowed.codes.contains(value)
+            && !allowed.notes.iter().any(|note| quoted.iter().any(|quote| note.contains(quote.as_str())))
+        {
             return Some(mutated);
         }
     }
@@ -1514,6 +1541,46 @@ fn collect_pure_quoted_in_list(
     if quotes.is_empty() { None } else { Some(quotes) }
 }
 
+fn negates_group(text: &str, kinds: &[CharKind], stmt_start: usize, open: usize) -> bool {
+    let bytes = text.as_bytes();
+    let Some(prev) = skip_ws_and_comments_back(bytes, kinds, stmt_start, open) else { return false };
+    kinds[prev] == CharKind::Code
+        && (matches!(bytes[prev], b'^' | b'~')
+            || bytes[..=prev].ends_with("¬".as_bytes())
+            || matches!(prev_token_before(text, kinds, stmt_start, open), PrevToken::Keyword(word) if word == "NOT"))
+}
+
+/// Finds the IF condition whose immediate action is DELETE.
+fn delete_condition(text: &str, kinds: &[CharKind], start: usize, end: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let delete_end = skip_ws_and_comments_back(bytes, kinds, start, end)? + 1;
+    let delete_start = delete_end.checked_sub("DELETE".len())?;
+    if delete_start < start || !bytes[delete_start..delete_end].eq_ignore_ascii_case(b"DELETE") {
+        return None;
+    }
+
+    let mut condition = None;
+    let mut i = start;
+    while i < delete_start {
+        if kinds[i] == CharKind::Code && bytes[i] == b'(' {
+            i = find_matching_paren(bytes, kinds, i)? + 1;
+        } else if let Some((word, after)) = read_ident(text, kinds, i) {
+            if text[word..after].eq_ignore_ascii_case("IF") && condition.is_none() {
+                condition = Some(word);
+            } else if text[word..after].eq_ignore_ascii_case("THEN") {
+                if skip_ws_and_comments(bytes, kinds, after) == delete_start {
+                    return condition.map(|begin| (begin, word));
+                }
+                condition = None;
+            }
+            i = after;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
 /// Generates `codelist_value` seeds that expect SAS041.
 fn seed_codelist_values(file: &str, text: &str, kinds: &[CharKind], spec: &SpecInfo) -> Vec<Seed> {
     if !spec.spec_enabled || spec.datasets.is_empty() {
@@ -1559,8 +1626,27 @@ fn seed_codelist_values(file: &str, text: &str, kinds: &[CharKind], spec: &SpecI
                 )
             });
             if !skip_stmt {
+                let excluded_condition = if in_data_step
+                    && first_word
+                        .as_ref()
+                        .is_some_and(|(word, _)| matches!(word.as_str(), "IF" | "ELSE" | "WHEN" | "OTHERWISE"))
+                {
+                    delete_condition(text, kinds, first, stmt_end)
+                } else {
+                    None
+                };
                 let mut i = first;
                 while i < stmt_end {
+                    if let Some((start, end)) = excluded_condition
+                        && (start..end).contains(&i)
+                    {
+                        i = end;
+                        continue;
+                    }
+                    if kinds[i] == CharKind::Code && bytes[i] == b'(' && negates_group(text, kinds, stmt_start, i) {
+                        i = find_matching_paren(bytes, kinds, i).map_or(stmt_end, |close| close + 1);
+                        continue;
+                    }
                     if kinds[i] != CharKind::Code || !is_ident_start(bytes[i]) {
                         i += 1;
                         continue;
@@ -1623,79 +1709,55 @@ fn seed_codelist_values(file: &str, text: &str, kinds: &[CharKind], spec: &SpecI
                         continue;
                     }
 
-                    // Handle `V in ('A', 'B')` and `V not in ('A', 'B')` in comparison contexts.
-                    if is_comp_ctx && let Some((os, oe)) = read_ident(text, kinds, after_v) {
-                        let op_word = text[os..oe].to_ascii_uppercase();
-                        let in_after = if op_word == "IN" {
-                            Some(oe)
-                        } else if op_word == "NOT" {
-                            let next = skip_ws_and_comments(bytes, kinds, oe);
-                            read_ident(text, kinds, next).and_then(|(ns, ne)| {
-                                if text[ns..ne].eq_ignore_ascii_case("IN") { Some(ne) } else { None }
-                            })
-                        } else {
-                            None
-                        };
-                        if let Some(after_in) = in_after {
-                            let open = skip_ws_and_comments(bytes, kinds, after_in);
-                            if open < stmt_end
-                                && kinds[open] == CharKind::Code
-                                && bytes[open] == b'('
-                                && let Some(close) = find_matching_paren(bytes, kinds, open)
-                                && close < stmt_end
+                    // Handle `V in ('A', 'B')` in comparison contexts.
+                    if is_comp_ctx
+                        && let Some((os, after_in)) = read_ident(text, kinds, after_v)
+                        && text[os..after_in].eq_ignore_ascii_case("IN")
+                    {
+                        let open = skip_ws_and_comments(bytes, kinds, after_in);
+                        if open < stmt_end
+                            && kinds[open] == CharKind::Code
+                            && bytes[open] == b'('
+                            && let Some(close) = find_matching_paren(bytes, kinds, open)
+                            && close < stmt_end
+                        {
+                            let after_close = next_token_after(text, kinds, close + 1, stmt_end);
+                            if is_valid_comp_next(&after_close)
+                                && let Some(quotes) = collect_pure_quoted_in_list(bytes, kinds, open, close)
                             {
-                                let after_close = next_token_after(text, kinds, close + 1, stmt_end);
-                                if is_valid_comp_next(&after_close)
-                                    && let Some(quotes) = collect_pure_quoted_in_list(bytes, kinds, open, close)
-                                {
-                                    for (q, qend) in quotes {
-                                        let inner = &text[q + 1..qend - 1];
-                                        if !inner.as_bytes().contains(&bytes[q])
-                                            && let Some(mutated) = mutate_quoted_code(inner, &codelists[&var_upper])
-                                        {
-                                            let line = line_of_offset(text, q);
-                                            if let Some(seed) = make_replacement_seed(
-                                                "codelist_value",
-                                                file,
-                                                "SAS041",
-                                                text,
-                                                SeedLocation { anchor_line: line, mutated_line: line, call_line: None },
-                                                (q + 1, qend - 1),
-                                                &mutated,
-                                            ) {
-                                                seeds.push(seed);
-                                            }
+                                for (q, qend) in quotes {
+                                    let inner = &text[q + 1..qend - 1];
+                                    if !inner.as_bytes().contains(&bytes[q])
+                                        && let Some(mutated) = mutate_quoted_code(inner, &codelists[&var_upper])
+                                    {
+                                        let line = line_of_offset(text, q);
+                                        if let Some(seed) = make_replacement_seed(
+                                            "codelist_value",
+                                            file,
+                                            "SAS041",
+                                            text,
+                                            SeedLocation { anchor_line: line, mutated_line: line, call_line: None },
+                                            (q + 1, qend - 1),
+                                            &mutated,
+                                        ) {
+                                            seeds.push(seed);
                                         }
                                     }
                                 }
-                                i = close + 1;
-                                continue;
                             }
+                            i = close + 1;
+                            continue;
                         }
                     }
 
-                    // Handle `=`, `EQ`, `^=`, `~=`, `¬=`, `NE` comparisons and `V = 'const';` DATA step assignments.
-                    let (op_is_eq, op_end) = if bytes[after_v] == b'=' {
-                        (true, Some(after_v + 1))
-                    } else if after_v + 1 < stmt_end
-                        && matches!(bytes[after_v], b'^' | b'~')
-                        && bytes[after_v + 1] == b'='
-                    {
-                        (false, Some(after_v + 2))
-                    } else if after_v + 2 < stmt_end
-                        && bytes[after_v] == 0xC2
-                        && bytes[after_v + 1] == 0xAC
-                        && bytes[after_v + 2] == b'='
-                    {
-                        (false, Some(after_v + 3))
-                    } else if let Some((os, oe)) = read_ident(text, kinds, after_v) {
-                        if matches!(text[os..oe].to_ascii_uppercase().as_str(), "EQ" | "NE") {
-                            (false, Some(oe))
-                        } else {
-                            (false, None)
-                        }
+                    // Handle `=` and `EQ` comparisons and `V = 'const';` DATA step assignments.
+                    let equals = bytes[after_v] == b'=';
+                    let op_end = if equals {
+                        Some(after_v + 1)
                     } else {
-                        (false, None)
+                        read_ident(text, kinds, after_v)
+                            .filter(|&(os, oe)| text[os..oe].eq_ignore_ascii_case("EQ"))
+                            .map(|(_, after_eq)| after_eq)
                     };
 
                     if let Some(after_op) = op_end {
@@ -1710,7 +1772,7 @@ fn seed_codelist_values(file: &str, text: &str, kinds: &[CharKind], spec: &SpecI
                             let rhs_valid = if is_comp_ctx {
                                 is_valid_comp_next(&next)
                             } else {
-                                is_assign_ctx && op_is_eq && next == NextToken::StmtEnd
+                                is_assign_ctx && equals && next == NextToken::StmtEnd
                             };
                             if qend >= qstart + 2 && rhs_valid {
                                 let inner = &text[qstart + 1..qend - 1];
@@ -2358,6 +2420,38 @@ run;
     assert!(line6_cl[0].text.contains("'A' || ARMCD = 'TRT'"), "LHS concat must stay untouched: {}", line6_cl[0].text);
     assert!(cl_seeds.iter().all(|s| s.anchor_line != 7 && s.anchor_line != 8), "RHS/IN concat skipped: {cl_seeds:?}");
 
+    for statement in [
+        "if ARMCD ^= 'TRT' then output;",
+        "if ARMCD ~= 'TRT' then output;",
+        "if ARMCD ¬= 'TRT' then output;",
+        "if ARMCD ne 'TRT' then output;",
+        "if ARMCD not in ('TRT') then output;",
+        "if not /* filter */ (ARMCD = 'TRT') then output;",
+        "if ^(ARMCD in ('TRT') or (ARMCD = 'PBO')) then output;",
+        "if ~(ARMCD = 'TRT' or ARMCD = 'PBO') then output;",
+        "if ¬(ARMCD = 'TRT' or ARMCD = 'PBO') then output;",
+        "if ARMCD = 'TRT' then /* filter */ delete;",
+        "else if (ARMCD in ('TRT') or ARMCD = 'PBO')\nthen delete;",
+    ] {
+        let program = format!("data adsl;\n{statement}\nrun;\n");
+        let seeds = generate_seeds("adsl.sas", &program, &spec, &catalog);
+        assert!(seeds.iter().all(|seed| seed.class != "codelist_value"), "{statement}: {seeds:?}");
+    }
+
+    for statement in [
+        "if ARMCD = 'TRT' then output;",
+        "if ARMCD eq 'TRT' then delete_flag = 1;",
+        "if ARMCD in ('TRT') then output;",
+        "if not (ARMCD = 'PBO') or ARMCD = 'TRT' then output;",
+        "if ARMCD = 'TRT' then if ARMCD in ('PBO') then delete;",
+    ] {
+        let program = format!("data adsl;\n{statement}\nrun;\n");
+        let seeds = generate_seeds("adsl.sas", &program, &spec, &catalog);
+        let values: Vec<_> = seeds.iter().filter(|seed| seed.class == "codelist_value").collect();
+        assert_eq!(values.len(), 1, "{statement}: {values:?}");
+        assert!(values[0].text.contains("'TRZ'"), "{statement}: {values:?}");
+    }
+
     // Only `excludeVars` is mutated for `catalog_keyword`, never required `dataIn` or prefix param `codeOutPrefix`.
     let kw_seeds: Vec<&Seed> = seeds.iter().filter(|s| s.class == "catalog_keyword").collect();
     assert!(kw_seeds.iter().all(|s| !s.text.contains("codeOutPrefi") || s.text.contains("codeOutPrefix=")));
@@ -2381,6 +2475,46 @@ run;
     assert!(disabled_seeds.iter().all(|s| s.class != "spec_variable" && s.class != "codelist_value"));
     assert!(disabled_seeds.iter().any(|s| s.class == "catalog_keyword"));
     assert!(disabled_seeds.iter().any(|s| s.class == "catalog_required"));
+}
+
+#[test]
+fn codelist_seeds_avoid_values_quoted_in_workbook_notes() {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let path = root.join(format!("study-eval-notes-{}.xlsx", std::process::id()));
+    let mut workbook = rust_xlsxwriter::Workbook::new();
+    let variables = workbook.add_worksheet().set_name("Variable Metadata").unwrap();
+    variables
+        .write_row(
+            0,
+            0,
+            [
+                "Dataset Name",
+                "Variable Name",
+                "Codelist",
+                "Source / Derivation / Comment",
+                "Comments / Mapping instructions",
+            ],
+        )
+        .unwrap();
+    variables.write_row(1, 0, ["ADSL", "ARMCD", "ARM", "Use 'TRZ' for derived values"]).unwrap();
+    variables.write_row(2, 0, ["DM", "ARMCD", "", "", "Map to \"PBZ\""]).unwrap();
+    let codes = workbook.add_worksheet().set_name("Codelist").unwrap();
+    codes.write_row(0, 0, ["Codelist Name", "Code"]).unwrap();
+    codes.write_row(1, 0, ["ARM", "TRT"]).unwrap();
+    codes.write_row(2, 0, ["ARM", "PBO"]).unwrap();
+    workbook.save(&path).unwrap();
+
+    let bin = Path::new(env!("CARGO_BIN_EXE_sas-language-server"));
+    let settings = json!({ "specWorkbooks": [{ "path": path, "librefs": ["SDTM"] }] });
+    let spec = load_spec_info(bin, root, &settings);
+    fs::remove_file(path).unwrap();
+
+    let program = "data adsl; set sdtm.dm; if ARMCD in ('TRT', 'PBO'); run;";
+    let seeds = generate_seeds("adsl.sas", program, &spec, &CatalogInfo::default());
+    let values: Vec<_> = seeds.iter().filter(|seed| seed.class == "codelist_value").collect();
+    assert_eq!(values.len(), 2, "{values:?}");
+    assert!(values.iter().any(|seed| seed.text.contains("'TRQ', 'PBO'")), "{values:?}");
+    assert!(values.iter().any(|seed| seed.text.contains("'TRT', 'PBQ'")), "{values:?}");
 }
 
 #[test]
