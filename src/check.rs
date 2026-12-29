@@ -15,6 +15,7 @@ use crate::document::Document;
 use crate::language::Dialect;
 use crate::roots::{self, Roots};
 use crate::settings::Settings;
+use crate::study::{self, Catalogs};
 use crate::text::Encoding;
 use crate::validate::{finding_json, index_answers, limited, reported, severity_name, summary};
 use crate::workspace::{Workspace, is_source_file, source_files, spelling_key};
@@ -137,6 +138,12 @@ fn check(roots: Roots, settings: Settings, targets: &[Target], include_info: boo
     let mut questions = Questions::default();
     for target in targets {
         questions.extend(diagnostics::questions(&workspace.settings, &target.document));
+    }
+    // A call of a catalogue macro in another file can define the macro variables that a target reads.
+    if !questions.variables.is_empty() {
+        let catalogs = Catalogs::of_settings(&workspace.settings, &workspace.roots);
+        let creators = catalogs.macros().filter(|entry| !entry.creates.is_empty());
+        questions.calls.extend(creators.map(|entry| entry.name.to_ascii_lowercase()));
     }
     if !questions.is_empty() {
         let directories = workspace.roots.directories();
@@ -321,6 +328,7 @@ fn hook(options: &Options, agent: Agent) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     // Without the warning of `from_environment`, because a hook writes nothing but findings.
+    study::silence();
     let found = check(roots, Settings::try_from_environment().unwrap_or_default(), &targets, false);
     let text: String = targets.iter().zip(&found).map(|(target, findings)| lines(&target.given, findings)).collect();
     match agent {

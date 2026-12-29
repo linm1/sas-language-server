@@ -6,6 +6,7 @@ use tree_sitter::Node;
 use crate::analysis::SymbolKind;
 use crate::builtins::{self, Callable};
 use crate::document::Document;
+use crate::study::Catalogs;
 use crate::workspace::Workspace;
 
 /// Returns the signature of the innermost call around a position and the index of the argument at the position.
@@ -14,7 +15,9 @@ pub fn signature_help(workspace: &Workspace, document: &Document, position: Posi
     let (name, open, kind) = enclosing_call(document, offset)?;
     let arguments = split_arguments(&document.text[open..offset]);
     let (label, parameters, description) = if kind == CallKind::Macro {
-        user_macro(workspace, &name).or_else(|| builtin(builtins::macro_function(&format!("%{name}"))?))?
+        user_macro(workspace, &name)
+            .or_else(|| builtin(builtins::macro_function(&format!("%{name}"))?))
+            .or_else(|| catalog_macro(workspace, &name))?
     } else {
         let builtin_call =
             if kind == CallKind::Routine { builtins::call_routine(&name) } else { builtins::function(&name) };
@@ -125,6 +128,15 @@ fn user_macro(workspace: &Workspace, name: &str) -> Option<Signature> {
     Some((detail, parameters, definition.documentation.clone()))
 }
 
+/// Returns the signature of a macro of a catalogue, with a positional parameter written without `=`.
+fn catalog_macro(workspace: &Workspace, name: &str) -> Option<Signature> {
+    let catalogs = Catalogs::of_settings(&workspace.settings, &workspace.roots);
+    let entry = catalogs.find(name)?;
+    let parameters = entry.declared();
+    let label = format!("%{}({})", entry.name, parameters.join(", "));
+    Some((label, parameters, entry.description.clone()))
+}
+
 /// Returns the signature of an FCMP function of the workspace from its header.
 fn user_function(workspace: &Workspace, name: &str) -> Option<Signature> {
     let definition = user_definition(workspace, SymbolKind::Function, name)?;
@@ -134,7 +146,7 @@ fn user_function(workspace: &Workspace, name: &str) -> Option<Signature> {
 }
 
 /// Returns the parameters of a parameter list that starts after its opening parenthesis, up to the closing one.
-fn parameter_list(text: &str) -> Vec<String> {
+pub(crate) fn parameter_list(text: &str) -> Vec<String> {
     let mut depth = 0i32;
     let mut end = text.len();
     for (index, character) in text.char_indices() {
@@ -190,7 +202,7 @@ fn call_of(document: &Document, node: Node, offset: usize) -> Option<(String, us
 
 /// Splits an argument text at the commas that are not inside nested parentheses or quotes. The result has one
 /// more element than the text has such commas.
-fn split_arguments(text: &str) -> Vec<&str> {
+pub(crate) fn split_arguments(text: &str) -> Vec<&str> {
     let mut depth = 0i32;
     let mut quote: Option<char> = None;
     let mut pieces = Vec::new();

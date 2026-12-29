@@ -7,6 +7,7 @@ use crate::analysis::{Occurrence, SymbolKind, format_name};
 use crate::builtins;
 use crate::document::Document;
 use crate::navigation::{display_name, occurrence_at};
+use crate::study::Catalogs;
 use crate::workspace::Workspace;
 
 /// Returns the hover text at a position.
@@ -63,6 +64,7 @@ fn entity(workspace: &Workspace, document: &Document, occurrence: &Occurrence) -
                 builtins::keyword(builtins::MACRO_STATEMENTS, &format!("%{name}"))
                     .map(|keyword| keyword.description.to_string())
             })
+            .or_else(|| catalog_macro(workspace, name))
             .or_else(|| {
                 Some(format!(
                     "Macro `%{}`, not defined in the workspace. It may be an autocall macro.",
@@ -81,6 +83,14 @@ fn entity(workspace: &Workspace, document: &Document, occurrence: &Occurrence) -
         }
         _ => None,
     }
+}
+
+/// Returns the hover text of a macro of a catalogue.
+fn catalog_macro(workspace: &Workspace, name: &str) -> Option<String> {
+    let catalogs = Catalogs::of_settings(&workspace.settings, &workspace.roots);
+    let entry = catalogs.find(name)?;
+    let description = entry.description.as_ref().map(|text| format!("\n{text}\n")).unwrap_or_default();
+    Some(format!("```sas\n{}\n```\n{description}\nMacro of a macro catalogue", entry.signature()))
 }
 
 /// The largest number of variables that the hover text of a data set lists.

@@ -14,14 +14,17 @@ use serde_json::{Value, json};
 use super::arguments::Arguments;
 use super::session::Session;
 use super::tools::AgentTool;
+use crate::analysis::SymbolKind;
 use crate::diagnostics::{self, Finding};
 use crate::document::Document;
 use crate::language::Dialect;
 use crate::roots::{self, Roots};
+use crate::signature;
 use crate::spec::{self, data};
+use crate::study::{self, Catalogs, Specs, tools::ListedMacro, tools::ListedParameter};
 use crate::text::{Encoding, LineIndex};
 use crate::validate::{finding_json, limited, reported, summary};
-use crate::workspace::parallel;
+use crate::workspace::{Stamp, parallel};
 
 /// The name of the document of code that goes into no file. No file can have it.
 const SNIPPET: &str = "<code>.sas";
@@ -75,6 +78,10 @@ pub(super) struct Validated {
     asks: bool,
     /// The generation of the index of the result, which counts when `asks` is true.
     generation: u64,
+    /// The `dataset` argument of the call.
+    dataset: Option<String>,
+    /// The state of the workbooks and catalogues of the result.
+    study: Vec<(PathBuf, Option<Stamp>)>,
     result: Value,
 }
 
@@ -83,10 +90,16 @@ impl Session {
         match tool {
             AgentTool::Validate => self.validate(arguments),
             AgentTool::CheckSpec => self.check_spec(arguments),
-            AgentTool::Diagnose => match text(arguments, "file") {
-                Some(file) => self.validate_file(file, false),
-                None => self.diagnose_workspace(),
-            },
+            AgentTool::Diagnose => {
+                let dataset = self.dataset(arguments)?;
+                match text(arguments, "file") {
+                    Some(file) => self.validate_file(file, false, dataset),
+                    None => self.diagnose_workspace(dataset.as_deref()),
+                }
+            }
+            AgentTool::SpecLookup => self.spec_lookup(arguments),
+            AgentTool::Scaffold => self.scaffold_dataset(arguments),
+            AgentTool::MacroLookup => self.macro_lookup(text(arguments, "name").unwrap_or_default()),
             AgentTool::FindSymbol => self.find_symbol(arguments),
             AgentTool::References => {
                 let locations: Option<Vec<Location>> = self.at_position(
@@ -283,22 +296,106 @@ impl Session {
         if at_line.is_some() && context.is_none() {
             return Err("Invalid arguments: `at_line` needs `context_file`.".to_string());
         }
+        let dataset = self.dataset(arguments)?;
         match (text(arguments, "file"), text(arguments, "code")) {
-            (Some(file), None) if context.is_none() => self.validate_file(file, include_info),
-            (None, Some(code)) => self.validate_code(code, context, at_line, include_info),
+            (Some(file), None) if context.is_none() => self.validate_file(file, include_info, dataset),
+            (None, Some(code)) => self.validate_code(code, context, at_line, include_info, dataset),
             _ => {
                 Err("Invalid arguments: give either `file` or `code`, and `context_file` only with `code`.".to_string())
             }
         }
     }
 
+    /// Returns the `dataset` argument of validate_sas and diagnose. It is an error when the usable workbooks of the
+    /// settings do not have the dataset.
+    fn dataset(&self, arguments: &Arguments) -> Result<Option<String>, String> {
+        let Some(dataset) = text(arguments, "dataset") else { return Ok(None) };
+        let specs = Specs::of_settings(self.settings(), &self.roots);
+        study::tools::known_dataset(&specs, dataset)?;
+        Ok(Some(dataset.to_string()))
+    }
+
+    /// Returns the workbooks of the `spec` argument, or else those of the settings, and what cannot be read of them
+    /// and of the macro catalogues.
+    fn specs(&self, arguments: &Arguments) -> Result<(Specs, Vec<String>), String> {
+        let given: Vec<&str> = match arguments.get("spec") {
+            Some(Value::String(path)) => vec![path],
+            Some(Value::Array(paths)) => paths.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        let specs = if !given.is_empty() {
+            let paths = given.into_iter().map(|path| Ok((self.resolve(path)?, path.to_string())));
+            Specs::of_paths(&paths.collect::<Result<Vec<_>, String>>()?)
+        } else if !self.settings().spec_workbooks.is_empty() {
+            Specs::of_settings(self.settings(), &self.roots)
+        } else {
+            return Err("No specification workbook: set specWorkbooks or pass spec.".to_string());
+        };
+        let mut not_checked = specs.not_checked.clone();
+        not_checked.extend(Catalogs::of_settings(self.settings(), &self.roots).not_checked);
+        Ok((specs, not_checked))
+    }
+
+    fn spec_lookup(&mut self, arguments: &Arguments) -> Result<Value, String> {
+        let (specs, not_checked) = self.specs(arguments)?;
+        let variables: Option<Vec<String>> = arguments
+            .get("variables")
+            .and_then(Value::as_array)
+            .map(|names| names.iter().filter_map(Value::as_str).map(str::to_string).collect());
+        study::tools::lookup(&specs, text(arguments, "dataset"), variables.as_deref(), not_checked)
+    }
+
+    fn scaffold_dataset(&mut self, arguments: &Arguments) -> Result<Value, String> {
+        let (specs, _) = self.specs(arguments)?;
+        let dataset = text(arguments, "dataset").unwrap_or_default();
+        study::tools::scaffold(&specs, dataset, text(arguments, "output"))
+    }
+
+    /// Returns a macro of the workspace or the autocall folders, or else of the catalogues.
+    fn macro_lookup(&mut self, name: &str) -> Result<Value, String> {
+        let name = name.trim_start_matches('%');
+        self.refresh_validator();
+        let catalogs = Catalogs::of_settings(self.settings(), &self.roots);
+        let lower = name.to_ascii_lowercase();
+        let workspace = self.validator().server.workspace();
+        let definitions = workspace
+            .files()
+            .flat_map(|(uri, file)| file.named(SymbolKind::Macro, &lower).map(move |found| (uri, found)))
+            .filter(|(_, occurrence)| occurrence.definition);
+        // The first file by its URI answers, so that the result does not depend on the order of the index.
+        let first = definitions.min_by(|a, b| (a.0, a.1.range.start).cmp(&(b.0, b.1.range.start)));
+        if let Some((uri, occurrence)) = first.map(|(uri, occurrence)| (uri.clone(), occurrence.clone())) {
+            let path = uri.to_file_path().ok().filter(|path| self.roots.contains(path));
+            let listed = ListedMacro {
+                name: occurrence.display.trim_start_matches('%').to_string(),
+                source: "workspace",
+                file: path.as_deref().map(|path| self.below_its_root(path)),
+                line: path.is_some().then(|| occurrence.range.start.line + 1),
+                description: occurrence.documentation,
+                parameters: declared_parameters(occurrence.detail.as_deref().unwrap_or_default()),
+            };
+            return Ok(listed.json());
+        }
+        if let Some(entry) = catalogs.find(name) {
+            return Ok(ListedMacro::of_catalog(entry).json());
+        }
+        let defined = self.validator().server.workspace().files().flat_map(|(_, file)| {
+            file.occurrences
+                .iter()
+                .filter(|occurrence| occurrence.kind == SymbolKind::Macro && occurrence.definition)
+                .map(|occurrence| occurrence.display.trim_start_matches('%'))
+        });
+        let known = catalogs.macros().map(|entry| entry.name.as_str()).chain(defined);
+        Err(study::tools::unknown_macro(name, known))
+    }
+
     /// Returns the result of a file.
-    fn validate_file(&mut self, file: &str, include_info: bool) -> Result<Value, String> {
+    fn validate_file(&mut self, file: &str, include_info: bool, dataset: Option<String>) -> Result<Value, String> {
         let located = self.locate(file)?;
         // The index spells a file as its listing does, and so has to the document, which replaces the indexed file.
         let path: PathBuf = std::path::absolute(&located).unwrap_or(located);
         let content = read(&self.roots, &path, file)?;
-        self.checked(path, content, None, include_info)
+        self.checked(path, content, None, include_info, dataset)
     }
 
     /// Returns the result of a file, or of the `code` at the bytes `snippet` of a text. The result of an earlier call
@@ -310,14 +407,18 @@ impl Session {
         content: String,
         snippet: Option<(usize, usize)>,
         include_info: bool,
+        dataset: Option<String>,
     ) -> Result<Value, String> {
         let key = (path, snippet.is_some());
         let mut cached = self.validated.remove(&key).filter(|cached| cached.document.text == content);
         let mut refreshed = false;
+        let study = study::revision(self.settings(), &self.roots);
         let roots = &self.roots;
         if let Some(entry) = cached.take_if(|entry| {
             entry.include_info == include_info
                 && entry.snippet == snippet
+                && entry.dataset == dataset
+                && entry.study == study
                 && entry.includes.iter().all(|(places, missing)| diagnostics::missing(roots, places) == *missing)
         }) {
             refreshed = entry.asks;
@@ -344,13 +445,23 @@ impl Session {
         }
         // Looked up before the findings, so that a file that appears in between is seen at the next call.
         let includes = diagnostics::includes(state.server.workspace(), &document);
-        let mut findings = diagnostics::findings(state.server.workspace(), &document);
+        let mut findings = diagnostics::findings_of(state.server.workspace(), &document, dataset.as_deref());
         if let Some(snippet) = snippet {
             findings = inside(&document, snippet, findings);
         }
         let result = result(&reported(findings, include_info));
         let generation = state.documents.generation();
-        let entry = Validated { document, snippet, include_info, includes, asks, generation, result: result.clone() };
+        let entry = Validated {
+            document,
+            snippet,
+            include_info,
+            includes,
+            asks,
+            generation,
+            dataset,
+            study,
+            result: result.clone(),
+        };
         self.validated.insert(key, entry);
         Ok(result)
     }
@@ -368,6 +479,7 @@ impl Session {
         context: Option<&str>,
         at_line: Option<u64>,
         include_info: bool,
+        dataset: Option<String>,
     ) -> Result<Value, String> {
         let (path, mut before) = match context {
             Some(file) => {
@@ -397,10 +509,10 @@ impl Session {
         }
         let snippet = (before.len(), before.len() + code.len());
         let newline = if code.ends_with('\n') || after.is_empty() { "" } else { "\n" };
-        self.checked(path, format!("{before}{code}{newline}{after}"), Some(snippet), include_info)
+        self.checked(path, format!("{before}{code}{newline}{after}"), Some(snippet), include_info, dataset)
     }
 
-    fn diagnose_workspace(&mut self) -> Result<Value, String> {
+    fn diagnose_workspace(&mut self, dataset: Option<&str>) -> Result<Value, String> {
         self.refresh_validator();
         let state = self.validator();
         let mut paths: Vec<PathBuf> = state.documents.indexed_files().cloned().collect();
@@ -410,7 +522,7 @@ impl Session {
             // Only a file whose real path is inside a root is a file of the workspace, however it is spelled.
             let content = read(&workspace.roots, path, "").ok()?;
             let document = document(path, content).ok()?;
-            Some(reported(diagnostics::findings(workspace, &document), false))
+            Some(reported(diagnostics::findings_of(workspace, &document, dataset), false))
         });
         let files: Vec<Value> = paths
             .iter()
@@ -457,6 +569,22 @@ fn inside(document: &Document, (start, end): (usize, usize), findings: Vec<Findi
         found.push(finding);
     }
     found
+}
+
+/// Returns the parameters of a `%MACRO` statement, which the detail of a definition holds as `%name(a,b=1)`.
+fn declared_parameters(detail: &str) -> Vec<ListedParameter> {
+    let Some((_, list)) = detail.split_once('(') else { return Vec::new() };
+    signature::parameter_list(list)
+        .into_iter()
+        .map(|parameter| {
+            let (name, default) = match parameter.split_once('=') {
+                Some((name, default)) => (name.trim().to_string(), Some(default.trim().to_string())),
+                None => (parameter, None),
+            };
+            let positional = default.is_none();
+            ListedParameter { name, required: false, positional, default, values: None, description: None }
+        })
+        .collect()
 }
 
 fn respond<T: DeserializeOwned>(response: lsp_server::Response) -> Result<T, String> {

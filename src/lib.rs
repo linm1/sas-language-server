@@ -24,6 +24,7 @@ pub mod settings;
 pub mod signature;
 pub mod spec;
 pub mod structure;
+pub mod study;
 pub mod text;
 pub mod validate;
 pub mod workspace;

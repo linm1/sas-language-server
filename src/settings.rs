@@ -21,7 +21,40 @@ pub struct Settings {
     pub macro_variables: Vec<String>,
     /// The names of procedures that SAS has beyond the list of the server, such as those of other products.
     pub procedures: Vec<String>,
+    /// The specification workbooks of a study. A relative path is resolved against the first workspace folder.
+    pub spec_workbooks: Vec<SpecWorkbook>,
+    /// The catalogues of macros whose source is not in the workspace. A relative path is resolved against the first
+    /// workspace folder.
+    pub macro_catalogs: Vec<String>,
     pub diagnostics: DiagnosticSettings,
+}
+
+/// A specification workbook, given as a path or as a path with the librefs that hold its datasets.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum SpecWorkbook {
+    Path(String),
+    Limited {
+        path: String,
+        #[serde(default)]
+        librefs: Vec<String>,
+    },
+}
+
+impl SpecWorkbook {
+    pub fn path(&self) -> &str {
+        match self {
+            SpecWorkbook::Path(path) | SpecWorkbook::Limited { path, .. } => path,
+        }
+    }
+
+    /// Returns the librefs that limit the reads of the datasets of the workbook. An empty list sets no limit.
+    pub fn librefs(&self) -> &[String] {
+        match self {
+            SpecWorkbook::Path(_) => &[],
+            SpecWorkbook::Limited { librefs, .. } => librefs,
+        }
+    }
 }
 
 /// The checks that can be turned off.
@@ -32,11 +65,13 @@ pub struct DiagnosticSettings {
     pub undefined_macro_variables: bool,
     /// Marks %LOCAL macro variables that the macro does not use.
     pub unused_local_macro_variables: bool,
+    /// Checks programs against the specification workbooks.
+    pub spec: bool,
 }
 
 impl Default for DiagnosticSettings {
     fn default() -> DiagnosticSettings {
-        DiagnosticSettings { undefined_macro_variables: true, unused_local_macro_variables: true }
+        DiagnosticSettings { undefined_macro_variables: true, unused_local_macro_variables: true, spec: true }
     }
 }
 
@@ -99,6 +134,20 @@ impl Settings {
 mod tests {
     use super::Settings;
     use serde_json::json;
+
+    #[test]
+    fn reads_study_settings_in_both_workbook_forms() {
+        let settings = Settings::from_value(Some(&json!({
+            "specWorkbooks": ["a.xlsx", { "path": "b.xlsx", "librefs": ["adam"] }, { "path": "c.xlsx" }],
+            "macroCatalogs": ["m.json"],
+            "diagnostics": { "spec": false }
+        })));
+        let books: Vec<_> = settings.spec_workbooks.iter().map(|book| (book.path(), book.librefs().len())).collect();
+        assert_eq!(books, [("a.xlsx", 0), ("b.xlsx", 1), ("c.xlsx", 0)]);
+        assert_eq!(settings.macro_catalogs, ["m.json"]);
+        assert!(!settings.diagnostics.spec);
+        assert!(Settings::default().diagnostics.spec);
+    }
 
     #[test]
     fn reads_nested_and_partial_settings() {

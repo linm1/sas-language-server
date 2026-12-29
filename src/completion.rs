@@ -14,6 +14,7 @@ use crate::context::{CursorContext, Step, cursor_context, previous_word};
 use crate::document::Document;
 use crate::language::Dialect;
 use crate::navigation::in_scope;
+use crate::study::Catalogs;
 use crate::workspace::Workspace;
 
 /// The words after which a data set name follows.
@@ -168,7 +169,7 @@ fn functions(workspace: &Workspace, items: &mut Items) {
     }
 }
 
-/// Adds the macro statements, the macro functions and the macros of the workspace.
+/// Adds the macro statements, the macro functions and the macros of the workspace and of the catalogues.
 fn macros(workspace: &Workspace, items: &mut Items) {
     items.keywords(builtins::MACRO_STATEMENTS, CompletionItemKind::KEYWORD, "macro statement");
     for function in builtins::MACRO_FUNCTIONS {
@@ -197,6 +198,13 @@ fn macros(workspace: &Workspace, items: &mut Items) {
                 Some(insert),
             );
         }
+    }
+    let catalogs = Catalogs::of_settings(&workspace.settings, &workspace.roots);
+    for entry in catalogs.macros() {
+        let label = format!("%{}", entry.name);
+        let insert = if entry.parameters.is_empty() { label.clone() } else { format!("{label}($0)") };
+        let detail = Some(entry.signature());
+        items.add(label, CompletionItemKind::SNIPPET, detail, entry.description.clone(), Some(insert));
     }
 }
 

@@ -706,7 +706,8 @@ fn lsp_hover_signature_help_and_completion_for_catalog_macros() {
     );
     let updated = lsp.diagnostics(&main_uri);
     assert!(updated.iter().any(|d| d["code"] == "SAS026"), "clearing macroCatalogs should trigger SAS026: {updated:?}");
-    assert_eq!(lsp.result("textDocument/hover", at(0, 13)), Value::Null);
+    let cleared = lsp.result("textDocument/hover", at(0, 13));
+    assert!(!cleared.to_string().contains("Trim the length of character variables."), "{cleared}");
 
     lsp.shutdown();
     fs::remove_dir_all(base).unwrap();

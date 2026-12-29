@@ -27,6 +27,10 @@ pub enum Kind {
     Object,
     /// An array of objects, empty by default.
     Objects,
+    /// An array of strings, empty by default.
+    Strings,
+    /// A string or an array of strings.
+    TextOrStrings,
     /// A parameter that a call can leave out and that then has no value.
     Optional(&'static Kind),
 }
@@ -52,12 +56,12 @@ impl Param {
     /// Returns the default value, or nothing when the parameter is required.
     fn default(&self) -> Option<Value> {
         match self.kind {
-            Kind::File | Kind::Object => None,
+            Kind::File | Kind::Object | Kind::TextOrStrings => None,
             Kind::Integer { default, .. } => default.map(Value::from),
             Kind::Boolean { default } => default.map(Value::from),
             Kind::Text { default } => default.map(Value::from),
             Kind::Encoding => Some(Value::from(ENCODINGS[0])),
-            Kind::Objects => Some(json!([])),
+            Kind::Objects | Kind::Strings => Some(json!([])),
             Kind::Optional(_) => None,
         }
     }
@@ -82,6 +86,8 @@ impl Param {
             Kind::Encoding => json!({ "type": "string", "enum": ENCODINGS }),
             Kind::Object => json!({ "type": "object" }),
             Kind::Objects => json!({ "type": "array", "items": { "type": "object" } }),
+            Kind::Strings => json!({ "type": "array", "items": { "type": "string" } }),
+            Kind::TextOrStrings => json!({ "type": ["string", "array"], "items": { "type": "string" } }),
             Kind::Optional(_) => json!({}),
         };
         if let Some(default) = self.default() {
@@ -111,6 +117,10 @@ impl Param {
             Kind::Encoding => value.as_str().is_some_and(|name| ENCODINGS.contains(&name)),
             Kind::Object => value.is_object(),
             Kind::Objects => value.as_array().is_some_and(|items| items.iter().all(Value::is_object)),
+            Kind::Strings => value.as_array().is_some_and(|items| items.iter().all(Value::is_string)),
+            Kind::TextOrStrings => {
+                value.is_string() || value.as_array().is_some_and(|items| items.iter().all(Value::is_string))
+            }
             Kind::Optional(_) => false,
         }
     }
@@ -126,6 +136,8 @@ impl Param {
             Kind::Encoding => format!("\"{}\" or \"{}\"", ENCODINGS[0], ENCODINGS[1]),
             Kind::Object => "an object".to_string(),
             Kind::Objects => "an array of objects".to_string(),
+            Kind::Strings => "an array of strings".to_string(),
+            Kind::TextOrStrings => "a string or an array of strings".to_string(),
             Kind::Optional(_) => "left out".to_string(),
         }
     }

@@ -8,6 +8,8 @@ mod agent;
 mod arguments;
 mod documents;
 mod session;
+#[cfg(test)]
+mod study_tests;
 mod tools;
 
 use std::io::{self, BufRead, Write};
@@ -25,10 +27,13 @@ use session::Session;
 const PROTOCOL_VERSIONS: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 
 /// The `instructions` of the result of `initialize`.
-const INSTRUCTIONS: &str = "Tools for SAS, DS2 and CASL programs from sas-language-server. After you write or change a \
-program, call validate_sas with the file, or check code with it before you put it into a file, and correct what it \
-reports. The tools validate_sas, diagnose, find_symbol, references, rename_edits, outline and explain_at count lines \
-and columns from 1, and a column counts UTF-16 code units. The sas_* tools count lines and characters from 0, in the \
+const INSTRUCTIONS: &str = "Tools for SAS, DS2 and CASL programs from sas-language-server. Before you write a dataset \
+program, call spec_lookup once per session without dataset, then spec_lookup with the dataset, then scaffold_dataset. \
+Before you call a macro that you have not called before in the session, call macro_lookup. After each edit of a program, \
+call validate_sas with the file, and with dataset when the program writes that dataset under another name, and correct \
+what it reports. You can check code with validate_sas before you put it into a file. Before you report the work as \
+done, call diagnose without file. The tools validate_sas, diagnose, find_symbol, references, rename_edits, outline and \
+explain_at count lines and columns from 1, and a column counts UTF-16 code units. The sas_* tools count lines and characters from 0, in the \
 unit of their encoding argument. Every file is inside a workspace root and is an absolute path, a path relative to the \
 first root or a file: URI. The tools read the files on disk at every call. No tool changes a file.";
 

@@ -19,6 +19,7 @@ use crate::document::Document;
 use crate::language::Dialect;
 use crate::roots::Roots;
 use crate::settings::Settings;
+use crate::study::{Catalogs, catalog};
 use crate::workspace::Workspace;
 
 /// The names whose definitions, in other files, can change the findings of a document.
@@ -112,14 +113,16 @@ pub(super) fn files<'a>(workspace: &'a Workspace, document: &'a Document) -> imp
 }
 
 /// Returns the lower-case names of the macro variables that the macro calls of the workspace create through the
-/// parameters of the macros, and the lower-case prefixes of the names that they create.
+/// parameters of the macros, and the lower-case prefixes of the names that they create. A call of a macro of a
+/// catalogue creates the variables that the catalogue lists for it.
 ///
 /// The value of a parameter, or its default value when the call does not give it, defines the variable that it names
 /// when it is one SAS name. It defines every name that starts with its leading SAS name when the macro adds text to the
 /// value or when the name is followed by `&` or `%`. A value that starts with `&` or `%` defines nothing.
 pub(super) fn created_variables(workspace: &Workspace, document: &Document) -> (HashSet<String>, Vec<String>) {
-    let mut exact = HashSet::new();
-    let mut prefixes = Vec::new();
+    let catalogs = Catalogs::of_settings(&workspace.settings, &workspace.roots);
+    let calls = files(workspace, document).flat_map(|file| file.calls.iter());
+    let (mut exact, mut prefixes) = catalog::created(&catalogs, calls);
     let creators: Vec<&MacroSignature> = files(workspace, document)
         .flat_map(|file| file.macros.iter())
         .filter(|signature| !signature.creates.is_empty())
@@ -192,23 +195,19 @@ pub(super) fn check(workspace: &Workspace, document: &Document, found: &mut Vec<
             ));
         }
     }
+    let catalogs = Catalogs::of_settings(&workspace.settings, &workspace.roots);
     for call in scan.calls {
-        macro_call(workspace, document, &call, found);
+        macro_call(workspace, document, &catalogs, &call, found);
     }
 }
 
 /// Appends SAS026 and SAS027 of a macro call.
-fn macro_call(workspace: &Workspace, document: &Document, call: &Call, found: &mut Vec<Finding>) {
+fn macro_call(workspace: &Workspace, document: &Document, catalogs: &Catalogs, call: &Call, found: &mut Vec<Finding>) {
     let mut definitions =
         files(workspace, document).flat_map(|file| file.macros.iter()).filter(|signature| signature.name == call.name);
     let Some(definition) = definitions.next() else {
         if !is_sas_macro(&call.name) {
-            found.push(Finding::new(
-                "SAS026",
-                call.range,
-                format!("No file of the workspace or the autocall folders defines the macro {}", call.display),
-                "Check the name, or add the folder of the macro to the autocall setting.",
-            ));
+            undefined_call(document, catalogs, call, found);
         }
         return;
     };
@@ -234,6 +233,27 @@ fn macro_call(workspace: &Workspace, document: &Document, call: &Call, found: &m
     }
 }
 
+/// Appends the findings of a call of a macro that no file of the workspace defines, which are those of its catalogue
+/// entry or else SAS026.
+fn undefined_call(document: &Document, catalogs: &Catalogs, call: &Call, found: &mut Vec<Finding>) {
+    if let Some(entry) = catalogs.find(&call.name) {
+        let call = catalog::Call {
+            display: &call.display,
+            range: call.range,
+            name_end: call.name_end,
+            keywords: &call.keywords,
+        };
+        catalog::check_call(&document.text, &call, entry, found);
+    } else {
+        found.push(Finding::new(
+            "SAS026",
+            call.range,
+            format!("No file of the workspace or the autocall folders defines the macro {}", call.display),
+            "Check the name, or add the folder of the macro to the autocall setting.",
+        ));
+    }
+}
+
 /// A `&name` inside a single-quoted string.
 struct Quoted {
     name: String,
@@ -246,6 +266,8 @@ struct Call {
     name: String,
     display: String,
     range: Range,
+    /// The byte after the name.
+    name_end: usize,
     keywords: Vec<(String, String, Range)>,
 }
 
@@ -397,6 +419,7 @@ fn record_call(document: &Document, node: Node, name: Node, scan: &mut Scan) {
         name: bare.to_ascii_lowercase(),
         display: display.to_string(),
         range: document.node_range(name),
+        name_end: name.end_byte(),
         keywords,
     });
 }

@@ -61,8 +61,19 @@ run;
 ";
 
 /// The tools that `tools/list` lists without `--legacy-tools`.
-const AGENT_TOOLS: [&str; 8] =
-    ["validate_sas", "diagnose", "find_symbol", "references", "rename_edits", "outline", "explain_at", "check_spec"];
+const AGENT_TOOLS: [&str; 11] = [
+    "validate_sas",
+    "diagnose",
+    "find_symbol",
+    "references",
+    "rename_edits",
+    "outline",
+    "explain_at",
+    "check_spec",
+    "spec_lookup",
+    "scaffold_dataset",
+    "macro_lookup",
+];
 
 const TOOLS: [&str; 25] = [
     "sas_hover",
@@ -615,7 +626,7 @@ fn writes_only_json_rpc_to_standard_output_with_debug_logs() {
 }
 
 #[test]
-fn lists_the_8_tools_of_the_agent_surface() {
+fn lists_the_11_tools_of_the_agent_surface() {
     let root = temporary_directory("agent-tools-list");
     let mut mcp = Mcp::start(&[&root]);
     let result = mcp.result("tools/list", json!({}));

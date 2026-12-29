@@ -126,7 +126,7 @@ The `instructions` text tells the agent to call `validate_sas` after it writes a
 
 ### 2.4 tools/list
 
-The result is `{"tools":[...]}` and no `nextCursor`. It holds the 8 tools `validate_sas`, `diagnose`, `find_symbol`, `references`, `rename_edits`, `outline`, `explain_at` and `check_spec`, whose arguments and results `docs/validation/CONTRACT.md` describes. With `--legacy-tools` the 25 tools of section 3 follow them in the order of the table in section 3.2. The 25 tools can be called with or without the flag. A `params.cursor` is ignored. Each tool object has these keys.
+The result is `{"tools":[...]}` and no `nextCursor`. It holds the 11 tools `validate_sas`, `diagnose`, `find_symbol`, `references`, `rename_edits`, `outline`, `explain_at`, `check_spec`, `spec_lookup`, `scaffold_dataset` and `macro_lookup`, whose arguments and results `docs/validation/CONTRACT.md` and `docs/study/SPEC.md` describe. With `--legacy-tools` the 25 tools of section 3 follow them in the order of the table in section 3.2. The 25 tools can be called with or without the flag. A `params.cursor` is ignored. Each tool object has these keys.
 
 - `name`, the name in the table.
 - `title`, a short human readable name.
@@ -141,7 +141,7 @@ No tool has an `outputSchema`.
 The request has `params.name` and `params.arguments`. A missing `arguments` is the empty object.
 
 - A `params` that is not an object, a `params.name` that is missing or not a string, or an `arguments` that is not an object gives error -32602 with a message that starts with `Invalid params`.
-- A `params.name` that is not one of the 32 tool names gives error -32602 with the message `Unknown tool: <name>`, as in the error example of the tools page.
+- A `params.name` that is not one of the 36 tool names gives error -32602 with the message `Unknown tool: <name>`, as in the error example of the tools page.
 - Every other outcome is a result with `isError`. This follows the tools page, where invalid input data is a tool execution error, and the 2025-11-25 changelog, which states that "input validation errors should be returned as Tool Execution Errors rather than Protocol Errors to enable model self-correction".
 
 A successful call returns this result.

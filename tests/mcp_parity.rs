@@ -943,7 +943,10 @@ fn tools_list_offers_exactly_the_tools_of_the_capabilities() {
             "rename_edits",
             "outline",
             "explain_at",
-            "check_spec"
+            "check_spec",
+            "spec_lookup",
+            "scaffold_dataset",
+            "macro_lookup"
         ]
     );
     tools.retain(|tool| tool["name"].as_str().is_some_and(|name| name.starts_with("sas_")));

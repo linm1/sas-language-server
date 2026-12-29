@@ -2039,8 +2039,12 @@ fn study_eval() {
     let abs_settings = absolutize_settings(&root, &config.settings);
     let abs_settings_str = abs_settings.to_string();
 
-    // Clean run on every program with the study settings.
-    let clean = check_batched(&bin, &root, &abs_settings_str, &programs);
+    // Clean run on every program with the study settings, in a copy of the root without the excluded folders, so
+    // that the clean run and the mutants see the same workspace.
+    let clean_root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("study-eval-clean-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&clean_root);
+    copy_root_tree(&root, &clean_root, &excludes);
+    let clean = check_batched(&bin, &clean_root, &abs_settings_str, &programs);
     let known_set: BTreeSet<(String, usize, String)> =
         config.known.iter().map(|k| (normalize_rel(&k.file), k.line, k.rule.clone())).collect();
 
@@ -2077,7 +2081,7 @@ fn study_eval() {
 
     // Seed generation from workbook metadata and catalogue JSON.
     let spec_info = load_spec_info(&bin, &root, &abs_settings);
-    let catalog_info = load_catalog_info(&root, &abs_settings);
+    let catalog_info = load_catalog_info(&clean_root, &abs_settings);
     let mut sources: BTreeMap<String, String> = BTreeMap::new();
     let mut seeds = Vec::new();
     for prog in &programs {

@@ -43,6 +43,9 @@ pub enum AgentTool {
     Outline,
     ExplainAt,
     CheckSpec,
+    SpecLookup,
+    Scaffold,
+    MacroLookup,
 }
 
 /// A tool of the MCP mode.
@@ -197,6 +200,36 @@ const OPTIONAL_QUERY: Param = Param {
     description: "A part of the name of the symbol.",
 };
 
+const DATASET: Param = Param {
+    name: "dataset",
+    kind: Kind::Optional(&Kind::Text { default: None }),
+    description: "The specification dataset that the program writes, when it writes it under another name.",
+};
+const SPEC_DATASET: Param = Param {
+    name: "dataset",
+    kind: Kind::Optional(&Kind::Text { default: None }),
+    description: "The dataset to describe. Without it the datasets are listed.",
+};
+const NEEDED_DATASET: Param =
+    Param { name: "dataset", kind: Kind::Text { default: None }, description: "The dataset of the specification." };
+const VARIABLES: Param = Param {
+    name: "variables",
+    kind: Kind::Optional(&Kind::Strings),
+    description: "Only these variables of the dataset.",
+};
+const SPEC: Param = Param {
+    name: "spec",
+    kind: Kind::Optional(&Kind::TextOrStrings),
+    description: "Specification workbooks to read instead of the setting specWorkbooks.",
+};
+const OUTPUT: Param = Param {
+    name: "output",
+    kind: Kind::Optional(&Kind::Text { default: None }),
+    description: "The name of the output data set, by default the dataset name in lower case.",
+};
+const MACRO_NAME: Param =
+    Param { name: "name", kind: Kind::Text { default: None }, description: "The macro name without %." };
+
 const AT: &[Param] = &[AT_FILE, AT_LINE_NUMBER, COLUMN];
 
 /// Returns a tool of the agent surface.
@@ -211,19 +244,21 @@ const fn agent(
 }
 
 /// The tools that `tools/list` lists.
-pub static AGENT_TOOLS: [Tool; 8] = [
+pub static AGENT_TOOLS: [Tool; 11] = [
     agent(
         "validate_sas",
         "Validate SAS",
-        "Check a SAS file, or code before it goes into a file, for errors and risky constructs. Give `file` or `code`.",
-        &[&[OPTIONAL_FILE, CODE, CONTEXT_FILE, AT_LINE, INCLUDE_INFO]],
+        "Check a SAS file, or code before it goes into a file, for errors, risky constructs and differences from the \
+         specification. Give `file` or `code`. Call it after each edit of a program.",
+        &[&[OPTIONAL_FILE, CODE, CONTEXT_FILE, AT_LINE, INCLUDE_INFO, DATASET]],
         AgentTool::Validate,
     ),
     agent(
         "diagnose",
         "Diagnose workspace",
-        "List the errors and warnings of every SAS file of the workspace, or of one file.",
-        &[&[OPTIONAL_FILE]],
+        "List the errors and warnings of every SAS file of the workspace, or of one file. Call it without `file` before \
+         you report the work as done.",
+        &[&[OPTIONAL_FILE, DATASET]],
         AgentTool::Diagnose,
     ),
     agent(
@@ -249,6 +284,29 @@ pub static AGENT_TOOLS: [Tool; 8] = [
         "Compare a QC SAS program with the spec data of a specdata folder and list the differences.",
         &[&[AT_FILE, SPEC_DIR]],
         AgentTool::CheckSpec,
+    ),
+    agent(
+        "spec_lookup",
+        "Look up specification",
+        "Read the study specification instead of the workbooks. Before you write a dataset program, call it once per \
+         session without `dataset`, then with the dataset.",
+        &[&[SPEC_DATASET, VARIABLES, SPEC]],
+        AgentTool::SpecLookup,
+    ),
+    agent(
+        "scaffold_dataset",
+        "Scaffold dataset",
+        "Return the DATA step of a dataset with the attributes and KEEP list of the specification. Call it after \
+         spec_lookup and before you write the program.",
+        &[&[NEEDED_DATASET, SPEC, OUTPUT]],
+        AgentTool::Scaffold,
+    ),
+    agent(
+        "macro_lookup",
+        "Look up macro",
+        "Return the parameters of a macro. Call it before the first call of a macro that you write in the session.",
+        &[&[MACRO_NAME]],
+        AgentTool::MacroLookup,
     ),
 ];
 

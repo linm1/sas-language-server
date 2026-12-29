@@ -13,7 +13,7 @@ mod rule_tests_wave1b;
 #[cfg(test)]
 mod rule_tests_workspace;
 mod rules;
-mod semantic;
+pub(crate) mod semantic;
 
 use std::collections::{HashMap, HashSet};
 
@@ -29,6 +29,7 @@ use crate::analysis::SymbolKind;
 use crate::builtins;
 use crate::document::Document;
 use crate::language::Dialect;
+use crate::study;
 use crate::workspace::Workspace;
 use recovery::{Program, Syntax};
 
@@ -54,7 +55,12 @@ pub struct Finding {
 }
 
 impl Finding {
-    fn new(rule: &'static str, range: Range, message: impl Into<String>, hint: impl Into<String>) -> Finding {
+    pub(crate) fn new(
+        rule: &'static str,
+        range: Range,
+        message: impl Into<String>,
+        hint: impl Into<String>,
+    ) -> Finding {
         Finding { rule, range, message: message.into(), hint: hint.into(), data: None }
     }
 
@@ -89,6 +95,11 @@ pub fn diagnostics(workspace: &Workspace, document: &Document) -> Vec<Diagnostic
 /// Returns every finding of a document in the order of their positions. The workspace can hold the file of the
 /// document, which the document then replaces.
 pub fn findings(workspace: &Workspace, document: &Document) -> Vec<Finding> {
+    findings_of(workspace, document, None)
+}
+
+/// As `findings`, with `dataset` as the only dataset of the specification that the program writes.
+pub fn findings_of(workspace: &Workspace, document: &Document, dataset: Option<&str>) -> Vec<Finding> {
     let program = (document.dialect == Dialect::Sas)
         .then(|| Program::read(&document.text, document.tree.root_node().has_error()));
     let closed_macros = program.as_ref().map(|program| program.closed_macros.clone()).unwrap_or_default();
@@ -107,6 +118,7 @@ pub fn findings(workspace: &Workspace, document: &Document) -> Vec<Finding> {
         found.retain(|finding| !(unclosed && matches!(finding.rule, "SAS011" | "SAS012")));
         found.extend(errors);
         semantic::check(document, &mut found);
+        study::rules::check(workspace, document, dataset, &mut found);
     } else {
         found.extend(errors.into_iter().map(|error| error.finding));
     }

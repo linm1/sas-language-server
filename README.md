@@ -39,9 +39,10 @@ Usage: sas-language-server [--stdio]
 | Rename | the same entities, with a check that the new name is a valid SAS name |
 | Hover | the signature and leading comment of a macro or FCMP function, the value of a `%LET`, the variables of a data set, and descriptions of built-in functions, CALL routines, macro functions, automatic macro variables, procedures, statements and formats |
 | Completion | statements by step, procedure names after `PROC`, functions, macros after `%`, macro variables after `&`, data sets after SET, MERGE, FROM, `data=` and `out=`, members after `lib.`, formats, the variables of the data sets that the current step reads, and the names used in the current step |
-| Signature help | built-in functions, CALL routines and macro functions, and the macros and FCMP functions of the workspace. A keyword argument such as `by=x` selects the parameter of that name |
+| Signature help | built-in functions, CALL routines and macro functions, the macros and FCMP functions of the workspace, and the macros of macro catalogues. A keyword argument such as `by=x` selects the parameter of that name |
 | Inlay hints | the parameter name before each positional argument of a call of a macro of the workspace |
 | Document links | the quoted paths of %INCLUDE, LIBNAME and FILENAME statements that name an existing file or directory, resolved against the directory of the document |
+| Study checks | a program compared with the specification workbooks of a study and with macro catalogues, as described in [Study mode](#study-mode) |
 | Folding and selection ranges | folds from `queries/folds.scm`, and the chain of enclosing nodes |
 | Formatting | indentation of steps, DO and SELECT groups, macro blocks, COMPUTE blocks and continued statements, and removal of trailing white space, for the document, a range, or the current line after `;` is typed |
 
@@ -80,10 +81,25 @@ The client sends the settings as initialization options and in `workspace/didCha
 | `procedures` | `[]` | names of procedures that are not in the list of the server and are not reported as unknown |
 | `diagnostics.undefinedMacroVariables` | `true` | reports macro variables that no file of the workspace defines |
 | `diagnostics.unusedLocalMacroVariables` | `true` | marks `%LOCAL` macro variables that the macro does not use |
+| `diagnostics.spec` | `true` | compares programs with the specification workbooks |
+| `specWorkbooks` | `[]` | the `.xlsx` specification workbooks of a study. Each item is a path, or an object with `path` and `librefs`. A relative path is resolved against the first workspace folder |
+| `macroCatalogs` | `[]` | JSON files that describe macros whose source is not in the workspace. A relative path is resolved against the first workspace folder |
 
 ```json
 { "autocall": ["macros", "/opt/sas/shared/macros"], "macroVariables": ["env", "run_date"] }
 ```
+
+## Study mode
+
+Study mode checks SDTM, ADaM and TLF programs against the specification workbooks of a clinical study, and macro calls against macro catalogues. [`docs/study/SPEC.md`](docs/study/SPEC.md) describes the workbook sheets, the catalogue format and the rules SAS033 and SAS040 to SAS044. A rule reports nothing where the program text does not decide the answer. Hover, signature help and completion also describe the macros of the catalogues.
+
+```json
+{ "specWorkbooks": [{ "path": "specs/adam.xlsx", "librefs": ["adam"] }], "macroCatalogs": ["specs/macros.json"] }
+```
+
+In agent mode, the tools `spec_lookup`, `scaffold_dataset` and `macro_lookup` give an agent the variables, a starting DATA step and the macro parameters before it writes a program, and `validate_sas` and `diagnose` check the program afterwards. The VS Code extension does not declare `specWorkbooks` and `macroCatalogs` and does not pass them to its MCP server.
+
+`python scripts/build_macro_catalog.py <markdown folder> <output.json>` writes a macro catalogue from one Markdown file for each macro.
 
 ## Logging and problem reports
 
@@ -168,7 +184,7 @@ The semantic tokens of the server replace the colours of the TextMate grammars o
 
 ## Agent mode
 
-`sas-language-server --mcp` speaks the [Model Context Protocol](https://modelcontextprotocol.io/specification/2025-06-18) over standard input and output, with one JSON-RPC message per line. It lists 8 tools for agents, which count lines and columns from 1 and are described in [`docs/validation/CONTRACT.md`](docs/validation/CONTRACT.md): `validate_sas`, `diagnose`, `find_symbol`, `references`, `rename_edits`, `outline` and `explain_at`. Every path that they read is inside a workspace root. With `--legacy-tools` it also lists 25 tools, one for each request of the language server and `sas_diagnostics` for the diagnostics that the server publishes, and they can be called without the flag too. Each of the 25 tools builds the parameters of its LSP request from its arguments and returns the result of the language server unchanged in `structuredContent.result` and as JSON text. `tools/list` describes the arguments of every tool.
+`sas-language-server --mcp` speaks the [Model Context Protocol](https://modelcontextprotocol.io/specification/2025-06-18) over standard input and output, with one JSON-RPC message per line. It lists 11 tools for agents, which count lines and columns from 1 and are described in [`docs/validation/CONTRACT.md`](docs/validation/CONTRACT.md): `validate_sas`, `diagnose`, `find_symbol`, `references`, `rename_edits`, `outline`, `explain_at`, `check_spec`, `spec_lookup`, `scaffold_dataset` and `macro_lookup`. Every path that they read is inside a workspace root. With `--legacy-tools` it also lists 25 tools, one for each request of the language server and `sas_diagnostics` for the diagnostics that the server publishes, and they can be called without the flag too. Each of the 25 tools builds the parameters of its LSP request from its arguments and returns the result of the language server unchanged in `structuredContent.result` and as JSON text. `tools/list` describes the arguments of every tool.
 
 | Tools | LSP requests |
 |---|---|
@@ -278,7 +294,7 @@ The hook configuration files are `.claude/settings.json`, `.codex/hooks.json`, `
 | `src/server.rs` | capabilities, the initialize handshake, document synchronisation, background indexing, cancellation and the dispatch of requests |
 | `src/mcp/mod.rs` | the MCP mode, its JSON-RPC messages, `initialize` and `tools/call` |
 | `src/mcp/tools.rs` | the tools and the LSP parameters that each tool builds |
-| `src/mcp/agent.rs` | the 8 agent tools |
+| `src/mcp/agent.rs` | the 11 agent tools |
 | `src/mcp/arguments.rs` | the parameters of the tools, their schemas and the check of the arguments |
 | `src/mcp/session.rs` | one language server state per position encoding and the run of a tool call |
 | `src/mcp/documents.rs` | the files that the MCP mode reads again when they change on disk |
@@ -299,6 +315,12 @@ The hook configuration files are `.claude/settings.json`, `.codex/hooks.json`, `
 | `src/diagnostics/recovery.rs` | the position of syntax errors, unbalanced quotes and the suppression of follow-up errors |
 | `src/diagnostics/semantic.rs`, `src/diagnostics/semantic/` | SAS031 and SAS032, which read the program as statements and steps |
 | `src/check.rs` | the `check` command and the hooks |
+| `src/study.rs` | the specification workbooks and macro catalogues of the settings, read once for each change of a file |
+| `src/study/workbook.rs` | the reader of a specification workbook |
+| `src/study/catalog.rs` | the reader of a macro catalogue and the check of a call of a catalogue macro |
+| `src/study/program.rs`, `src/study/program/` | the data sets, variables, constants and attributes of a program |
+| `src/study/rules.rs` | SAS040 to SAS044 |
+| `src/study/tools.rs` | the results of `spec_lookup`, `scaffold_dataset` and `macro_lookup` |
 | `src/spec/`, `src/scaffold.rs` | the `spec` and `scaffold` commands |
 | `src/validate.rs` | the findings as `check` and the agent tools report them, and the files that a check needs |
 | `src/roots.rs` | the workspace roots and the check that a path is inside them |
@@ -310,6 +332,7 @@ The hook configuration files are `.claude/settings.json`, `.codex/hooks.json`, `
 | `tests/protocol.rs` | a session of requests on an in-memory connection |
 | `scripts/smoke_test.py` | the version and one language server session of a built executable |
 | `scripts/release_gate.sh` | the check that every job of a release run succeeded before it is published |
+| `scripts/build_macro_catalog.py` | a macro catalogue from Markdown files |
 | `tests/check_cli.rs` | the `check` command and the hook input of each agent |
 | `tests/corpus.rs` | every feature at many positions of the probe programs and, when it is checked out, the external corpus, with UTF-8 and UTF-16 positions |
 | `tests/incremental.rs` | random edits through incremental parsing, compared with fresh parses |
@@ -331,4 +354,4 @@ The hook configuration files are `.claude/settings.json`, `.codex/hooks.json`, `
 
 ## Spec data
 
-`sas-language-server spec [--format text|json] PROGRAM SPECDIR` compares a QC program with the spec data in a folder of JSON files, and `sas-language-server scaffold SPECDIR` prints the `ATTRIB` statement, parameter assignments, `KEEP` list and the `spec_var` and `param_lk` DATALINES blocks of the dataset. In agent mode the tool `check_spec` (`file`, `spec_dir`) returns the JSON of `spec`, so the agent surface has 8 tools. `docs/validation/CONTRACT.md` describes the files, the output and the exit codes, and the rules SAS031 and SAS032 of `check`. The source is in `src/spec/`, `src/scaffold.rs` and `src/diagnostics/semantic/`.
+`sas-language-server spec [--format text|json] PROGRAM SPECDIR` compares a QC program with the spec data in a folder of JSON files, and `sas-language-server scaffold SPECDIR` prints the `ATTRIB` statement, parameter assignments, `KEEP` list and the `spec_var` and `param_lk` DATALINES blocks of the dataset. In agent mode the tool `check_spec` (`file`, `spec_dir`) returns the JSON of `spec`. `docs/validation/CONTRACT.md` describes the files, the output and the exit codes, and the rules SAS031 and SAS032 of `check`. The source is in `src/spec/`, `src/scaffold.rs` and `src/diagnostics/semantic/`.

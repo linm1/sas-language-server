@@ -3,7 +3,7 @@
 //! The text is read as statements, which are grouped into DATA and PROC steps. A step that macro code can change is
 //! not read, and nothing that is known about data sets survives it, so that a rule is silent when it cannot decide.
 
-mod lex;
+pub(crate) mod lex;
 mod sql;
 mod ties;
 
