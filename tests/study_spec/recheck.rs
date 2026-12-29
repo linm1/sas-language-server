@@ -610,11 +610,47 @@ fn sas041_sql_rename_swap_does_not_use_codelist_of_new_name() {
 }
 
 #[test]
+fn sas041_sql_subquery_rename_name_literal_skips_codelist() {
+    validate_codelist(
+        "sql-subquery-rename-name-literal",
+        "options validvarname=any; proc sql; select a.id from (clin.dm as a inner join work.extra as b on a.id=b.id) where exists (select t.id from work.temp(drop=flag rename=(result='flag'n)) as t where t.flag='B'); quit;",
+        &[],
+    );
+}
+
+#[test]
+fn sas041_sql_rename_name_literal_skips_codelist() {
+    validate_codelist(
+        "sql-rename-name-literal",
+        "proc sql; select a.flag from clin.dm(drop=flag rename=(result='flag'n)) as a where a.flag='B'; quit;",
+        &[],
+    );
+}
+
+#[test]
+fn sas041_data_step_rename_name_literal_skips_codelist() {
+    validate_codelist(
+        "data-rename-name-literal",
+        "data x; set clin.dm(drop=flag rename=(result='flag'n)); if flag='B' then y=1; run;",
+        &[],
+    );
+}
+
+#[test]
 fn sas041_sql_unrenamed_column_checks_codelist_at_quote() {
     validate_codelist(
         "sql-unrenamed-codelist",
-        "proc sql;\nselect a.flag from clin.dm as a where a.flag='B';\nquit;",
-        &[("SAS041", 2, 46, &["FLAG"])],
+        "proc sql; select a.flag from clin.dm as a where a.flag='B'; quit;",
+        &[("SAS041", 1, 56, &["FLAG"])],
+    );
+}
+
+#[test]
+fn sas041_data_step_unrenamed_variable_checks_codelist_at_quote() {
+    validate_codelist(
+        "data-unrenamed-codelist",
+        "data x; set clin.dm; if flag='B' then y=1; run;",
+        &[("SAS041", 1, 30, &["FLAG"])],
     );
 }
 

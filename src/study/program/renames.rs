@@ -116,7 +116,7 @@ mod tests {
     #[test]
     fn leaves_a_where_option_unchecked_when_rename_hides_its_names() {
         for input in INPUTS {
-            for rename in ["rename=(&old=newflag)", "rename=&list", "rename=(x1-x3=y1-y3)"] {
+            for rename in ["rename=(&old=newflag)", "rename=&list", "rename=(x1-x3=y1-y3)", "rename=(x='newflag'n)"] {
                 let text = input.replace("{}", &format!("{rename} where=(newflag='BAD')"));
                 assert_eq!(checked(&text), (vec![], vec![]), "{text}");
             }
@@ -151,6 +151,36 @@ mod tests {
         ] {
             assert_eq!(compared(&text), ["flag"], "{text}");
         }
+    }
+
+    #[test]
+    fn takes_a_name_literal_in_rename_as_names_that_are_unknown() {
+        for rename in ["result='flag'n", "result=\"flag\"n", "result='FLAG'N", "'result'n=flag"] {
+            for text in [
+                format!("data a; set clin.dm(drop=flag rename=({rename})); if flag='B' then x=1; run;"),
+                format!("proc print data=clin.dm(drop=flag rename=({rename})); where flag='B'; run;"),
+                format!("proc sql; select * from clin.dm(drop=flag rename=({rename})) where flag='B'; quit;"),
+            ] {
+                assert_eq!(compared(&text), [""; 0], "{text}");
+            }
+        }
+        for text in [
+            "data a; set clin.dm(drop=flag); if flag='B'; run;",
+            "data a; set clin.ae(rename=(x='y'n)) clin.dm(where=(flag='B')); run;",
+            "data a; set clin.ae(rename=(x='y'n)); run; data b; set clin.dm; if flag='B'; run;",
+            "proc sql; select * from clin.dm where flag='B'; quit;",
+        ] {
+            assert_eq!(compared(text), ["flag"], "{text}");
+        }
+    }
+
+    #[test]
+    fn leaves_the_names_of_an_output_or_a_step_unknown_when_rename_holds_a_name_literal() {
+        let step = |text: &str| read(text).steps.remove(0);
+        let output = step("data adxx(rename=(result='flag'n)); set clin.dm; run;");
+        assert!(output.outputs[0].options.rename_unknown);
+        assert!(!output.unnamed_rename_unknown);
+        assert!(step("data adxx; set clin.dm; rename result='flag'n; run;").rename_unknown);
     }
 
     #[test]

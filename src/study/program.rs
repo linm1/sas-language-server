@@ -56,7 +56,7 @@ pub struct Options {
     pub keep: Option<Keep>,
     /// The old and new names of `RENAME=`.
     pub rename: Vec<(String, String)>,
-    /// True when `RENAME=` holds macro code or a name list, so the text does not show the new names.
+    /// True when `RENAME=` holds macro code, a name list or a name literal, so the text does not show the new names.
     pub rename_unknown: bool,
 }
 
@@ -95,7 +95,7 @@ pub struct DataStep {
     pub outputs: Vec<Output>,
     pub keeps: Vec<Keep>,
     pub rename: Vec<(String, String)>,
-    /// True when a RENAME statement holds macro code or a name list.
+    /// True when a RENAME statement holds macro code, a name list or a name literal.
     pub rename_unknown: bool,
     /// True when a `RENAME=` of the DATA statement hides its names and is of no output, because only macro code names
     /// its data set.
@@ -182,6 +182,12 @@ fn quoted(token: &Token) -> bool {
     token.text.starts_with(['\'', '"'])
 }
 
+/// Returns true for a name literal such as `'my var'n`.
+fn name_literal(token: &Token) -> bool {
+    let body = token.text.strip_suffix(['n', 'N']);
+    quoted(token) && body.is_some_and(|body| body.ends_with(['\'', '"']))
+}
+
 /// Returns true when names hold a list such as `a-z`, `a--z`, `a:` or `_numeric_`.
 fn name_list(tokens: &[&Token]) -> bool {
     tokens
@@ -189,9 +195,9 @@ fn name_list(tokens: &[&Token]) -> bool {
         .any(|token| matches!(token.text.as_str(), "-" | ":" | "_all_" | "_char_" | "_character_" | "_numeric_"))
 }
 
-/// Returns true when the names of a RENAME hold macro code or a name list.
+/// Returns true when the names of a RENAME hold macro code, a name list or a name literal.
 fn hides_names(tokens: &[&Token]) -> bool {
-    holds_macro_code(tokens) || name_list(tokens)
+    holds_macro_code(tokens) || name_list(tokens) || tokens.iter().any(|token| name_literal(token))
 }
 
 /// Returns the number of `RENAME=` options of a statement that hide their names. A value without parentheses hides

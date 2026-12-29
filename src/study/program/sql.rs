@@ -650,6 +650,20 @@ mod tests {
     }
 
     #[test]
+    fn leaves_the_names_of_an_alias_unchecked_when_rename_holds_a_name_literal() {
+        for query in [
+            "select a.id from (clin.dm as a inner join work.extra as b on a.id=b.id) where exists \
+             (select t.id from work.temp(drop=flag rename=(result='flag'n)) as t where t.flag='B')",
+            "select a.flag from clin.dm(drop=flag rename=(result='flag'n)) as a where a.flag='B'",
+        ] {
+            assert_eq!(compared(query), [""; 0], "{query}");
+            assert!(columns(query).iter().all(|column| !column.ends_with(".flag")), "{query}");
+        }
+        let query = "select * from clin.dm(rename=(result='flag'n)) a, clin.ae b where b.flag='B'";
+        assert_eq!(compared(query), ["flag"]);
+    }
+
+    #[test]
     fn gives_no_alias_name_of_a_query_that_joins_in_parentheses() {
         for query in [
             "select a.id from (a.scratch as b inner join clin.dm as a on b.id = a.id)",
