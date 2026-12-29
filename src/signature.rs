@@ -200,20 +200,47 @@ fn call_of(document: &Document, node: Node, offset: usize) -> Option<(String, us
     Some((text, open, kind))
 }
 
-/// Splits an argument text at the commas that are not inside nested parentheses or quotes. The result has one
-/// more element than the text has such commas.
+/// Returns true when a `(` that follows a text opens the argument of `%STR` or `%NRSTR`.
+pub(crate) fn opens_quoting(before: &str) -> bool {
+    let before = before.trim_end().as_bytes();
+    ["%str", "%nrstr"].iter().any(|name| {
+        before.len().checked_sub(name.len()).is_some_and(|at| before[at..].eq_ignore_ascii_case(name.as_bytes()))
+    })
+}
+
+/// Returns true when a text starts with a `%` and a quotation mark, parenthesis or `%`. Inside the argument of `%STR` or
+/// `%NRSTR` the first `%` quotes the character after it.
+pub(crate) fn starts_with_escape(text: &str) -> bool {
+    matches!(text.as_bytes(), [b'%', b'\'' | b'"' | b'(' | b')' | b'%', ..])
+}
+
+/// Splits an argument text at the commas that are not inside nested parentheses or quotes. In the argument of `%STR` or
+/// `%NRSTR`, a quotation mark or parenthesis that `%` quotes outside quotes neither opens nor closes them. The result
+/// has one more element than the text has such commas.
 pub(crate) fn split_arguments(text: &str) -> Vec<&str> {
     let mut depth = 0i32;
     let mut quote: Option<char> = None;
     let mut pieces = Vec::new();
     let mut start = 0;
-    for (index, character) in text.char_indices() {
+    // The depth inside the parentheses of the `%STR` or `%NRSTR` that the character is in.
+    let mut quoting = None;
+    let mut characters = text.char_indices();
+    while let Some((index, character)) = characters.next() {
         match (quote, character) {
             (Some(open), _) if character == open => quote = None,
             (Some(_), _) => {}
+            (None, '%') if quoting.is_some() && starts_with_escape(&text[index..]) => {
+                characters.next();
+            }
             (None, '\'' | '"') => quote = Some(character),
-            (None, '(' | '[' | '{') => depth += 1,
-            (None, ')' | ']' | '}') => depth -= 1,
+            (None, '(' | '[' | '{') => {
+                depth += 1;
+                quoting = quoting.or_else(|| (character == '(' && opens_quoting(&text[..index])).then_some(depth));
+            }
+            (None, ')' | ']' | '}') => {
+                depth -= 1;
+                quoting = quoting.filter(|&group| depth >= group);
+            }
             (None, ',') if depth == 0 => {
                 pieces.push(&text[start..index]);
                 start = index + 1;
@@ -262,5 +289,25 @@ mod tests {
         assert_eq!(help(text, Position::new(1, 7)), Some(("%rpt(ds, title, by=%str(a,b), where=)".to_string(), 2)));
         assert_eq!(help(text, Position::new(1, 12)).map(|help| help.1), Some(0));
         assert_eq!(help(text, Position::new(2, 14)).map(|help| help.1), Some(3));
+    }
+
+    #[test]
+    fn splits_past_the_quotes_and_parentheses_that_macro_quoting_escapes() {
+        for text in [
+            "%str(Subject%'s Value), b",
+            "%str(a %\" quote), b",
+            "%str(a%)b), c",
+            "%str(a%(b), c",
+            "%str(400%%), b",
+            "x='50%', y",
+            "x=\"Change (%)\", y",
+            "%STR (a%)b), c",
+            "%nrstr((a)%'), c",
+            "stat=n (%), by=",
+            "label=%bquote(50%), by=",
+            "label=%str(x) (%), by=",
+        ] {
+            assert_eq!(split_arguments(text).len(), 2, "{text}");
+        }
     }
 }

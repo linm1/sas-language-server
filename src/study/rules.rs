@@ -825,4 +825,19 @@ mod tests {
             assert_eq!(rules(&specs, &text, None), ["SAS041"], "{text}");
         }
     }
+
+    #[test]
+    fn checks_the_where_option_of_an_input_under_the_names_before_rename() {
+        let specs = specs(&[["ADXX", "FLAG", "", "DT", "", ""]], &[]);
+        let program = |rename: &str, value: &str| {
+            format!("data a; set adam.adxx(rename=({rename}) where=(newflag='{value}')); run;")
+        };
+        assert_eq!(rules(&specs, &program("flag=newflag", "DERIVED"), None), [""; 0]);
+        assert_eq!(rules(&specs, &program("&old=newflag", "BAD"), None), [""; 0]);
+        let text = program("flag=newflag", "BAD");
+        let found = findings(&specs, &document(&text), None);
+        assert_eq!(found.iter().map(|finding| finding.rule).collect::<Vec<_>>(), ["SAS041"]);
+        assert_eq!(found[0].range.start.character as usize, text.find("'BAD'").unwrap());
+        assert!(found[0].message.ends_with("FLAG in ADXX"), "{}", found[0].message);
+    }
 }

@@ -8,6 +8,7 @@
 mod attributes;
 mod comparisons;
 mod macro_code;
+mod renames;
 mod sql;
 
 use std::collections::HashMap;
@@ -17,6 +18,7 @@ use attributes::{attrib_statement, format_statement, label_statement, length_sta
 use comparisons::literal;
 use macro_code::{attached, generates, holds_macro_code, is_call, sas_code};
 pub(super) use macro_code::{is_macro_code, starts_with_trigger};
+use renames::InputCondition;
 
 /// A variable name with its bytes.
 #[derive(Clone, Debug)]
@@ -254,6 +256,8 @@ fn lets(statements: &[Vec<Token>]) -> HashMap<String, String> {
 struct Parser {
     lets: HashMap<String, String>,
     program: Program,
+    /// The `WHERE=` options of inputs whose `RENAME=` gives their variables other names.
+    conditions: Vec<InputCondition>,
 }
 
 impl Parser {
@@ -281,8 +285,9 @@ impl Parser {
         if attached(tokens, at) { None } else { self.table(token) }
     }
 
-    /// Reads the data set options whose parenthesis is at `open` and returns them with the index after them.
-    fn options(&mut self, tokens: &[&Token], open: usize, compare: bool) -> (Options, usize) {
+    /// Reads the data set options whose parenthesis is at `open` and returns them with the index after them. `input` is
+    /// true for a data set that the program reads.
+    fn options(&mut self, tokens: &[&Token], open: usize, compare: bool, input: bool) -> (Options, usize) {
         let mut options = Options::default();
         if !is(tokens.get(open), "(") {
             return (options, open);
@@ -299,6 +304,7 @@ impl Parser {
                 _ => {}
             }
         }
+        let mut condition = None;
         for (place, &start) in starts.iter().enumerate() {
             let value = &inside[start + 2..*starts.get(place + 1).unwrap_or(&inside.len())];
             match inside[start].text.as_str() {
@@ -328,6 +334,7 @@ impl Parser {
                     }
                 }
                 "where" => {
+                    condition = value.first().zip(value.last()).map(|(first, last)| first.start..last.end);
                     if compare {
                         self.condition(value);
                     }
@@ -338,11 +345,14 @@ impl Parser {
                 _ => {}
             }
         }
+        if input {
+            self.conditions.extend(condition.and_then(|clause| InputCondition::new(clause, &options)));
+        }
         (options, (close + 1).min(tokens.len()))
     }
 
     /// Reads the data set names of a statement from `from` up to an option of the statement or a `/`.
-    fn data_sets(&mut self, tokens: &[&Token], from: usize) -> Vec<(Table, Options)> {
+    fn data_sets(&mut self, tokens: &[&Token], from: usize, input: bool) -> Vec<(Table, Options)> {
         let mut found = Vec::new();
         let mut at = from;
         while at < tokens.len() && tokens[at].text != "/" && !is(tokens.get(at + 1), "=") {
@@ -353,7 +363,7 @@ impl Parser {
                 continue;
             }
             let table = self.table_at(tokens, at);
-            let (options, next) = self.options(tokens, at + 1, true);
+            let (options, next) = self.options(tokens, at + 1, true, input);
             at = next;
             if let Some(table) = table.filter(|table| table.member != "_null_") {
                 found.push((table, options));
@@ -363,7 +373,7 @@ impl Parser {
     }
 
     fn data_statement(&mut self, tokens: &[&Token]) {
-        let outputs = self.data_sets(tokens, 1);
+        let outputs = self.data_sets(tokens, 1, false);
         let outputs: Vec<Output> = outputs.into_iter().map(|(table, options)| Output { table, options }).collect();
         let writes = tokens.get(1).is_some_and(|token| !token.text.eq_ignore_ascii_case("_null_") && token.text != "/");
         // The options of a data set that only macro code names are not kept with an output.
@@ -385,7 +395,7 @@ impl Parser {
         }
         match first.text.as_str() {
             "set" | "merge" | "update" | "modify" => {
-                for (table, options) in self.data_sets(tokens, 1) {
+                for (table, options) in self.data_sets(tokens, 1, true) {
                     self.program.reads.push(Read { table, options });
                 }
             }
@@ -480,7 +490,7 @@ impl Parser {
                 continue;
             }
             let Some(table) = self.table_at(tokens, index + 2) else { continue };
-            let (options, _) = self.options(tokens, index + 3, true);
+            let (options, _) = self.options(tokens, index + 3, true, read);
             if read {
                 self.program.reads.push(Read { table, options });
             } else {
@@ -490,12 +500,17 @@ impl Parser {
     }
 }
 
+/// Returns true for a format or informat such as `date9.` or `comma10.2`, which ends with a `.` and its decimals.
+fn is_format(text: &str) -> bool {
+    text.split_once('.').is_some_and(|(_, decimals)| decimals.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Returns the variables of a `WHERE=` expression.
 fn where_variables(tokens: &[&Token]) -> Vec<Name> {
     tokens
         .iter()
         .enumerate()
-        .filter(|(index, _)| !is(tokens.get(index + 1), "("))
+        .filter(|(index, token)| !is(tokens.get(index + 1), "(") && !is_format(&token.text))
         .filter_map(|(_, token)| {
             // A part that follows a `.` is not a variable.
             let word = token.text.split('.').next().unwrap_or_default();
@@ -511,7 +526,7 @@ fn where_variables(tokens: &[&Token]) -> Vec<Name> {
 /// Reads a SAS program.
 pub fn read(text: &str) -> Program {
     let statements = lex::statements(text);
-    let mut parser = Parser { lets: lets(&statements), program: Program::default() };
+    let mut parser = Parser { lets: lets(&statements), program: Program::default(), conditions: Vec::new() };
     let mut mode = Mode::Open;
     let mut procedure = String::new();
     for statement in &statements {
@@ -568,6 +583,9 @@ pub fn read(text: &str) -> Program {
                 Mode::Open | Mode::Other { .. } => {}
             },
         }
+    }
+    for condition in &parser.conditions {
+        condition.apply(&mut parser.program);
     }
     parser.program
 }
@@ -691,5 +709,21 @@ mod tests {
                     data d; %let x = 1; %put &x; x = %sysfunc(today()); run;\n";
         let generated: Vec<bool> = read(text).steps.iter().map(|step| step.generated).collect();
         assert_eq!(generated, [true, true, true, false]);
+    }
+
+    #[test]
+    fn reads_no_variable_from_a_format_in_a_where_option() {
+        for (expression, expected) in [
+            ("put(adt, date9.) = '01JAN2020'", &["adt"][..]),
+            ("put(aval, best12.) = '1'", &["aval"]),
+            ("put(x, $char8.) = 'a'", &["x"]),
+            ("input(x, yymmdd10.) > 0", &["x"]),
+            ("put(x, comma10.2) = '1' and put(y, date.) = 'a'", &["x", "y"]),
+            ("trt01 = 'a' and visit1 = 2", &["trt01", "visit1"]),
+        ] {
+            let program = read(&format!("data a; set clin.dm(where=({expression})); run;"));
+            let names: Vec<&str> = program.reads[0].options.variables.iter().map(|name| name.text.as_str()).collect();
+            assert_eq!(names, expected, "{expression}");
+        }
     }
 }

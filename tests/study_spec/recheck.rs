@@ -206,14 +206,89 @@ fn flag_workbook(name: &str) -> Workspace {
     let ws = Workspace::new(name);
     let mut book = Workbook::new();
     let variables = book.add_worksheet().set_name("Variable Metadata").unwrap();
-    variables.write_row(0, 0, ["Dataset Name", "Variable Name"]).unwrap();
-    variables.write_row(1, 0, ["DM", "ID"]).unwrap();
-    variables.write_row(2, 0, ["DM", "FLAG"]).unwrap();
+    variables.write_row(0, 0, ["Dataset Name", "Variable Name", "Variable Type"]).unwrap();
+    for (row, fields) in [
+        ["DM", "ID", "text"],
+        ["DM", "FLAG", "text"],
+        ["DM", "LABEL", "text"],
+        ["DM", "COMPRESS", "text"],
+        ["DM", "ADT", "integer"],
+        ["ADX", "FLAG", "text"],
+        ["ADXX", "ID", "text"],
+        ["ADXX", "FLAG", "text"],
+        ["ADXX", "LABEL", "text"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        variables.write_row(row as u32 + 1, 0, fields).unwrap();
+    }
     let codes = book.add_worksheet().set_name("Codelist").unwrap();
     codes.write_row(0, 0, ["Codelist Name", "Code"]).unwrap();
-    codes.write_row(1, 0, ["DM.FLAG", "A"]).unwrap();
+    for (row, fields) in [["FLAG", "A"], ["LABEL", "Other"], ["COMPRESS", "NO"]].into_iter().enumerate() {
+        codes.write_row(row as u32 + 1, 0, fields).unwrap();
+    }
     book.save(ws.root.join("study.xlsx")).unwrap();
     ws
+}
+
+#[test]
+fn sql_dataset_options_do_not_check_codelists() {
+    let ws = flag_workbook("recheck-sql-dataset-options");
+    let code = "proc sql;
+create table adxx(label='Analysis Dataset') as select label from clin.dm;
+select * from clin.dm(label='Demographics');
+select * from clin.dm(compress='YES');
+quit;";
+    let result = ws.mcp(study_settings()).ok("validate_sas", json!({"code": code}));
+    assert_findings(&result, &[]);
+}
+
+#[test]
+fn sql_subquery_in_from_clause_with_macro_code_is_skipped() {
+    let ws = flag_workbook("recheck-sql-subquery-macro-alias");
+    let code = "proc sql;
+select s.renamed from (select a.renamed from adam.adx(rename=(flag=renamed)) as a) as s,
+    work.extra as &extra_alias;
+select s.id from (select a.typo as id from adam.adx as a) as s, work.extra as &extra_alias;
+quit;";
+    let result = ws.mcp(study_settings()).ok("validate_sas", json!({"code": code}));
+    assert_findings(&result, &[]);
+}
+
+#[test]
+fn sql_select_can_use_renamed_input_column() {
+    let ws = flag_workbook("recheck-sql-renamed-input");
+    let code = "proc sql;
+select a.renamed from adam.adx(rename=(flag=renamed)) as a;
+quit;";
+    let result = ws.mcp(study_settings()).ok("validate_sas", json!({"code": code}));
+    assert_findings(&result, &[]);
+}
+
+#[test]
+fn sql_update_and_alter_expressions_with_macro_code_skip_codelists() {
+    let ws = flag_workbook("recheck-sql-update-alter-macro");
+    let code = "data adxx; set clin.dm; run;
+proc sql;
+update adxx set id = case when &neg (flag='BAD') then 'Y' end;
+alter table adxx add constraint ck check (flag='BAD' and &cond);
+quit;";
+    let result = ws.mcp(study_settings()).ok("validate_sas", json!({"code": code}));
+    assert_findings(&result, &[]);
+}
+
+#[test]
+fn dataset_where_option_does_not_treat_put_formats_as_variables() {
+    let ws = flag_workbook("recheck-where-put-formats");
+    let code = "data scratch;
+set clin.dm(where=(put(adt, date9.) = '01JAN2020'));
+set clin.dm(where=(put(adt, best12.) = '42'));
+set clin.dm(where=(put(id, $char8.) = 'ABC'));
+set clin.dm(where=(flag='BAD'));
+run;";
+    let result = ws.mcp(study_settings()).ok("validate_sas", json!({"code": code}));
+    assert_findings(&result, &[("SAS041", 5, 25, &["FLAG"])]);
 }
 
 #[test]

@@ -173,8 +173,9 @@ fn clause_at(tokens: &[&Token], index: usize) -> Option<Range<usize>> {
     }
 }
 
-/// Returns the bytes of the tokens of each FROM clause that holds macro code. The ON conditions and the queries in
-/// parentheses are clauses of their own. A table name that a known `%LET` value completes is no macro code.
+/// Returns the bytes of the tokens of each FROM clause that holds macro code, with those of its queries in parentheses.
+/// The ON conditions are clauses of their own. Macro code inside an ON condition or a query in parentheses does not
+/// count for the FROM clause. A table name that a known `%LET` value completes is no macro code.
 fn skipped_from(tokens: &[&Token], table_names: &[usize]) -> Vec<Range<usize>> {
     let conditions: Vec<Range<usize>> =
         (0..tokens.len()).filter(|&index| tokens[index].text == "on").filter_map(|on| clause_at(tokens, on)).collect();
@@ -182,20 +183,26 @@ fn skipped_from(tokens: &[&Token], table_names: &[usize]) -> Vec<Range<usize>> {
     for (from, _) in tokens.iter().enumerate().filter(|(_, token)| token.text == "from") {
         let end = clause_end(tokens, from + 1, "from");
         let mut own = Vec::new();
+        let mut queries = Vec::new();
         let mut at = from + 1;
         while at < end {
+            let conditional = conditions.iter().any(|condition| condition.contains(&at));
             if tokens[at].text == "(" && is(tokens.get(at + 1), "select") {
-                at = closing(tokens, at);
+                let close = closing(tokens, at);
+                if !conditional {
+                    queries.extend_from_slice(&tokens[at..close]);
+                }
+                at = close;
                 continue;
             }
-            if !conditions.iter().any(|condition| condition.contains(&at)) {
+            if !conditional {
                 own.push(tokens[at]);
             }
             at += 1;
         }
         let code: Vec<&Token> = own.iter().copied().filter(|token| !table_names.contains(&token.start)).collect();
         if holds_macro_code(&code) {
-            skipped.extend(own.iter().map(|token| token.start..token.end));
+            skipped.extend(own.iter().chain(&queries).map(|token| token.start..token.end));
         }
     }
     skipped

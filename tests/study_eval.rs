@@ -834,8 +834,14 @@ fn read_ident(text: &str, kinds: &[CharKind], start: usize) -> Option<(usize, us
 }
 
 fn has_macro_trigger(bytes: &[u8], kinds: &[CharKind], start: usize, end: usize) -> bool {
-    (start..end)
-        .any(|i| matches!(kinds[i], CharKind::Code | CharKind::DoubleQuote) && (bytes[i] == b'&' || bytes[i] == b'%'))
+    (start..end.saturating_sub(1)).any(|i| {
+        matches!(kinds[i], CharKind::Code | CharKind::DoubleQuote)
+            && match bytes[i] {
+                b'&' => is_ident_start(bytes[i + 1]) || bytes[i + 1] == b'&',
+                b'%' => is_ident_start(bytes[i + 1]),
+                _ => false,
+            }
+    })
 }
 
 struct SeedLocation {
@@ -1019,6 +1025,7 @@ fn reference_statements<'a>(text: &'a str, kinds: &'a [CharKind]) -> impl Iterat
     let bytes = text.as_bytes();
     let mut start = 0;
     let mut proc_options = None;
+    let mut in_sql = false;
     bytes
         .iter()
         .zip(kinds)
@@ -1032,17 +1039,22 @@ fn reference_statements<'a>(text: &'a str, kinds: &'a [CharKind]) -> impl Iterat
             let word = &text[first..word_end];
             let after = skip_ws_and_comments(bytes, kinds, word_end);
             if word.eq_ignore_ascii_case("PROC") {
-                proc_options = read_ident(text, kinds, after).map(|(s, e)| {
-                    let name = &text[s..e];
-                    !name.eq_ignore_ascii_case("DATASETS") && !name.eq_ignore_ascii_case("COPY")
-                });
-                return Some((first, end, true));
+                let name = read_ident(text, kinds, after).map(|(s, e)| text[s..e].to_ascii_uppercase());
+                in_sql = name.as_deref() == Some("SQL");
+                proc_options = name.as_deref().map(|name| !matches!(name, "DATASETS" | "COPY"));
+                return (proc_options != Some(false)).then_some((first, end, true));
             }
             if (word.eq_ignore_ascii_case("DATA") && (after >= end || bytes[after] != b'='))
                 || word.eq_ignore_ascii_case("QUIT")
-                || (word.eq_ignore_ascii_case("RUN") && proc_options == Some(true))
             {
                 proc_options = None;
+                in_sql = false;
+            } else if word.eq_ignore_ascii_case("RUN") && proc_options == Some(true) {
+                proc_options = None;
+            }
+            // shortcut: skips the whole SQL statement, split into clauses if more seed coverage is needed
+            if in_sql && has_macro_trigger(bytes, kinds, first, end) {
+                return None;
             }
             (proc_options != Some(false)).then_some((first, end, proc_options == Some(true)))
         })
@@ -2563,6 +2575,8 @@ fn mutators_only_seed_dataset_references_from_supported_proc_options() {
     let catalog = CatalogInfo::default();
 
     for program in [
+        "proc copy in=work out=dm; quit; data scratch; flag='A'; run;",
+        "proc datasets lib=work data=clin.dm(keep=flag); quit;",
         "proc datasets library=work; append base=work.scratch data=clin.dm(keep=studyid flag); run; quit;",
         "proc datasets library=work; append base=work.scratch data=clin.dm; run; quit;
 data scratch; flag='A'; run;",
@@ -2583,6 +2597,28 @@ proc sort data=clin.dm(keep=flag) out=scratch; by flag; run;
 data scratch; flag='A'; run;";
     let seeds = generate_seeds("scratch.sas", program, &spec, &catalog);
     assert_eq!(seeds.iter().map(|seed| seed.expected_rule).collect::<Vec<_>>(), ["SAS040", "SAS041"], "{seeds:?}");
+}
+
+#[test]
+fn mutators_skip_sql_references_in_macro_bearing_clauses() {
+    let mut spec = SpecInfo::default();
+    spec.datasets.insert("DM".into(), BTreeSet::from(["FLAG".into()]));
+    spec.codelists.insert("DM".into(), BTreeMap::from([("FLAG".into(), BTreeSet::from(["A".into()]))]));
+    let catalog = CatalogInfo::default();
+
+    for source in ["&extra", "&&extra", "%extra()", "work.extra as &extra_alias"] {
+        let program = format!(
+            "proc sql; select * from clin.dm(keep=flag) a, {source}; quit;\n\
+                               data scratch; flag='A'; run;"
+        );
+        let seeds = generate_seeds("scratch.sas", &program, &spec, &catalog);
+        assert!(seeds.is_empty(), "{program}: {seeds:?}");
+    }
+
+    let program = "proc sql; select * from clin.dm(keep=flag where=(flag='A' & flag ne '&literal')) a
+                   where a.flag ne \"Signs & Symptoms (%)\"; quit;";
+    let seeds = generate_seeds("scratch.sas", program, &spec, &catalog);
+    assert!(seeds.iter().any(|seed| seed.class == "spec_variable"), "{seeds:?}");
 }
 
 #[test]

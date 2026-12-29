@@ -9,7 +9,7 @@ use serde::Deserialize;
 use super::program::{is_macro_code, starts_with_trigger};
 use crate::analysis::MacroCall;
 use crate::diagnostics::Finding;
-use crate::signature::split_arguments;
+use crate::signature::{opens_quoting, split_arguments, starts_with_escape};
 
 /// The only value of `schema` that is read.
 const SCHEMA: u64 = 1;
@@ -160,11 +160,18 @@ fn arguments(text: &str, name_end: usize) -> String {
     let mut found = String::new();
     let mut depth = 0usize;
     let mut quote = None;
+    // The depth inside the parentheses of the `%STR` or `%NRSTR` that the character is in.
+    let mut quoting = None;
     let mut characters = inside.char_indices();
     while let Some((at, character)) = characters.next() {
         match (quote, character) {
             (Some(open), _) if character == open => quote = None,
             (Some(_), _) => {}
+            (None, '%') if quoting.is_some() && starts_with_escape(&inside[at..]) => {
+                found.push(character);
+                found.extend(characters.next().map(|(_, quoted)| quoted));
+                continue;
+            }
             (None, '\'' | '"') => quote = Some(character),
             (None, '/') if inside[at..].starts_with("/*") => {
                 let end = inside[at + 2..].find("*/").map_or(inside.len(), |end| at + end + 4);
@@ -172,9 +179,15 @@ fn arguments(text: &str, name_end: usize) -> String {
                 found.push(' ');
                 continue;
             }
-            (None, '(') => depth += 1,
+            (None, '(') => {
+                depth += 1;
+                quoting = quoting.or_else(|| opens_quoting(&inside[..at]).then_some(depth));
+            }
             (None, ')') if depth == 0 => break,
-            (None, ')') => depth -= 1,
+            (None, ')') => {
+                depth -= 1;
+                quoting = quoting.filter(|&group| depth >= group);
+            }
             _ => {}
         }
         found.push(character);
@@ -286,5 +299,32 @@ mod tests {
         for fixed in ["a=&x", "&a x", "%m(x) y", "% ", "&", "&1", "%1", "x", ""] {
             assert!(!expands(fixed), "{fixed}");
         }
+    }
+
+    #[test]
+    fn reads_the_arguments_past_the_characters_that_macro_quoting_escapes() {
+        for inside in ["a=%str(Subject%'s), b=1", "a=%str(x%)y), b=1", "a=%str(x%(y), b=1", "a=%str(4%%), b=1"] {
+            assert_eq!(arguments(&format!("%m({inside}) c"), 2), inside);
+        }
+        assert_eq!(arguments("%m(a='50%') c", 2), "a='50%'");
+    }
+
+    #[test]
+    fn finds_a_required_parameter_after_an_escaped_quotation_mark() {
+        let catalog = read(
+            br#"{"schema": 1, "macros": [{"name": "mxTest",
+                "parameters": [{"name": "label"}, {"name": "dataIn", "required": true}]}]}"#,
+        )
+        .unwrap();
+        let rules = |text: &str| {
+            let call = Call { display: "%mxTest", range: Range::default(), name_end: 7, keywords: &[] };
+            let mut found = Vec::new();
+            check_call(text, &call, &catalog.macros[0], &mut found);
+            found.len()
+        };
+        assert_eq!(rules("%mxTest(label=%str(Subject%'s Value), dataIn=work.a)"), 0);
+        assert_eq!(rules("%mxTest(label=%str(Subject%'s Value))"), 1);
+        assert_eq!(rules("%mxTest(label=n (%), dataIn=work.a)"), 0);
+        assert_eq!(rules("%mxTest(label=%bquote(50%), dataIn=work.a)"), 0);
     }
 }

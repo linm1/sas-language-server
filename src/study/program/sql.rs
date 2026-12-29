@@ -67,6 +67,58 @@ fn assignments(tokens: &[&Token]) -> Vec<usize> {
 /// give their options a value with `=`.
 const COMPARING: [&str; 8] = ["(", "alter", "create", "delete", "insert", "select", "update", "validate"];
 
+/// The words after which a name and a `(` can start the data set options of a table.
+const BEFORE_TABLE: [&str; 7] = ["from", "into", "join", "like", "table", "update", "view"];
+
+/// Returns the indices of the `=` tokens of the data set options that follow a table name, without those inside a
+/// `WHERE=` expression.
+fn group_assignments(tokens: &[&Token], open: usize) -> Vec<usize> {
+    let mut found = Vec::new();
+    let close = closing(tokens, open);
+    let mut at = open + 1;
+    while at < close {
+        if tokens[at].text == "where" && is(tokens.get(at + 1), "=") {
+            found.push(at + 1);
+            at = after_group(tokens, at + 2);
+            continue;
+        }
+        if tokens[at].text == "=" {
+            found.push(at);
+        }
+        at += 1;
+    }
+    found
+}
+
+/// Returns the indices of the `=` tokens that compare nothing after the table names of a statement. These are those of the
+/// data set options and of the arguments of the macro calls that are attached to a name. `tables` holds the bytes at
+/// which table names start. A `(` after a table name starts options when a `name=` follows it.
+fn option_assignments(tokens: &[&Token], tables: &[usize]) -> Vec<usize> {
+    let mut found = Vec::new();
+    for name in 1..tokens.len() {
+        // The first table of a join in parentheses stands after them.
+        let before = tokens[..name].iter().rev().find(|token| token.text != "(");
+        let names_table = tables.contains(&tokens[name].start)
+            || before.is_some_and(|before| BEFORE_TABLE.contains(&before.text.as_str()));
+        if !names_table {
+            continue;
+        }
+        let mut at = name + 1;
+        loop {
+            let call = tokens.get(at).is_some_and(|next| next.start == tokens[at - 1].end && is_call(&next.text));
+            let open = at + usize::from(call);
+            if is(tokens.get(open), "(") && (call || is(tokens.get(open + 2), "=")) {
+                found.extend(group_assignments(tokens, open));
+            }
+            at = after_group(tokens, open);
+            if !call {
+                break;
+            }
+        }
+    }
+    found
+}
+
 /// What the aliases of one query stand for.
 #[derive(Default)]
 struct Aliases {
@@ -74,10 +126,13 @@ struct Aliases {
     bound: HashMap<String, Option<Table>>,
     /// The bytes at which the table names of FROM and JOIN start.
     places: Vec<usize>,
+    /// The old and new names of the `RENAME=` options of each alias.
+    renamed: HashMap<String, Vec<String>>,
 }
 
 impl Aliases {
-    fn bind(&mut self, alias: &str, table: Option<Table>) {
+    fn bind(&mut self, alias: &str, table: Option<Table>, renamed: &[String]) {
+        self.renamed.entry(alias.to_string()).or_default().extend_from_slice(renamed);
         self.bound
             .entry(alias.to_string())
             .and_modify(|known| {
@@ -158,9 +213,6 @@ impl Parser {
         if creates_table && let Some(table) = self.table_at(tokens, 2) {
             self.program.writes.push(table);
         }
-        if tokens.first().is_some_and(|first| COMPARING.contains(&first.text.as_str())) {
-            self.comparisons(tokens, &assignments(tokens));
-        }
         let mut blocks = Vec::new();
         query_blocks(tokens, None, &mut blocks);
         let first_read = self.program.reads.len();
@@ -180,12 +232,36 @@ impl Parser {
                 first.places.push(token.start);
             }
         }
+        let table_names: Vec<usize> = aliases.iter().flat_map(|query| query.places.iter().copied()).collect();
+        if tokens.first().is_some_and(|first| COMPARING.contains(&first.text.as_str())) {
+            let compare_nothing = [assignments(tokens), option_assignments(tokens, &table_names)].concat();
+            self.comparisons(tokens, &compare_nothing);
+        }
         for (index, block) in blocks.iter().enumerate() {
             self.columns(index, block, &blocks, &aliases);
             self.selected_constants(&block.tokens);
         }
-        let table_names: Vec<usize> = aliases.iter().flat_map(|query| query.places.iter().copied()).collect();
-        self.leave_out(&skipped_clauses(tokens, &table_names), first_read);
+        let skipped = match tokens {
+            [first, .., last] if self.changes_by_macro(tokens, &table_names) => {
+                std::iter::once(first.start..last.end).collect()
+            }
+            _ => skipped_clauses(tokens, &table_names),
+        };
+        self.leave_out(&skipped, first_read);
+    }
+
+    /// Returns true when an UPDATE, INSERT or ALTER statement holds macro code, which leaves the whole statement
+    /// unchecked. A table name that a known `%LET` value completes is no macro code.
+    fn changes_by_macro(&self, tokens: &[&Token], table_names: &[usize]) -> bool {
+        let target = match tokens.first().map(|first| first.text.as_str()) {
+            Some("update") => 1,
+            Some("alter" | "insert") => 2,
+            _ => return false,
+        };
+        tokens.iter().enumerate().any(|(index, token)| {
+            let names_table = index == target || table_names.contains(&token.start);
+            is_macro_code(&token.text) && !(names_table && self.table(token).is_some())
+        })
     }
 
     /// Removes the columns, constants and option variables that are at the bytes of a skipped clause. `first_read` is
@@ -210,6 +286,9 @@ impl Parser {
             let mut at = index + 1;
             while at < tokens.len() {
                 let mut table = None;
+                let mut renamed = Vec::new();
+                // True when the text does not show the new names of `RENAME=`.
+                let mut hidden = false;
                 if tokens[at].text == "(" {
                     at = after_group(tokens, at);
                 } else if attached(tokens, at) {
@@ -221,12 +300,16 @@ impl Parser {
                         break;
                     }
                     aliases.places.push(tokens[at].start);
-                    let (options, next) = self.options(tokens, at + 1, false);
+                    let (options, next) = self.options(tokens, at + 1, false, true);
                     at = next;
+                    renamed = options.rename.iter().flat_map(|(old, new)| [old.clone(), new.clone()]).collect();
+                    hidden = options.rename_unknown;
                     if let Some(table) = table.clone() {
                         self.program.reads.push(Read { table, options });
                     }
                 }
+                // What the alias stands for. Its columns are unknown when the new names are.
+                let bound = table.clone().filter(|_| !hidden);
                 let explicit = is(tokens.get(at), "as");
                 at += usize::from(explicit);
                 let word = tokens.get(at).filter(|token| !NOT_ALIAS.contains(&token.text.as_str()));
@@ -237,16 +320,16 @@ impl Parser {
                     // still names the table.
                     let (next, named) = glued_name(tokens, at);
                     if let Some(found) = table.as_ref().filter(|_| !explicit && !named) {
-                        aliases.bind(&found.member, table.clone());
+                        aliases.bind(&found.member, bound.clone(), &renamed);
                     }
                     at = next;
                 } else {
                     match (word.filter(|word| identifier(&word.text)), &table) {
                         (Some(alias), _) => {
-                            aliases.bind(&alias.text, table.clone());
+                            aliases.bind(&alias.text, bound, &renamed);
                             at += 1;
                         }
-                        (None, Some(found)) => aliases.bind(&found.member, table.clone()),
+                        (None, Some(found)) => aliases.bind(&found.member, bound, &renamed),
                         (None, None) => {}
                     }
                 }
@@ -274,7 +357,9 @@ impl Parser {
             let mut query = Some(index);
             while let Some(current) = query {
                 if let Some(bound) = aliases[current].bound.get(alias) {
-                    if let Some(table) = bound {
+                    let renamed = aliases[current].renamed.get(alias);
+                    let renames = renamed.is_some_and(|names| names.iter().any(|name| name == column));
+                    if let Some(table) = bound.as_ref().filter(|_| !renames) {
                         let start = token.start + alias.len() + 1;
                         let name = Name { text: column.to_string(), start, end: token.end };
                         self.program.columns.push(Column { table: table.clone(), name });
@@ -445,6 +530,107 @@ mod tests {
         for word in ["distinct", "unique"] {
             let program = read(&format!("proc sql; select {word} 'a' as v from lib.t; quit;"));
             assert_eq!(program.constants.len(), 1, "{word}");
+        }
+    }
+
+    #[test]
+    fn takes_a_data_set_option_after_a_table_name_as_no_comparison() {
+        for query in [
+            "create table adxx(label='Analysis Dataset') as select label from clin.dm",
+            "create table &lib..adxx(label='x') as select * from clin.dm",
+            "create view v(label='x') as select * from clin.dm",
+            "create table t like clin.dm(label='x')",
+            "select * from clin.dm(label='Demographics')",
+            "select * from clin.dm(compress='YES')",
+            "select * from clin.dm (type='DATA' label='x') a",
+            "select * from clin.dm(dbtype=(flag='char(5)'))",
+            "select * from clin.dm a, clin.ae(label='x')",
+            "select * from clin.dm a join clin.ae(label='x') b on a.x=b.x",
+            "insert into adxx(label='x') select * from clin.dm",
+            "update adxx(label='x') set y=z",
+            "delete from adxx(label='x')",
+            "alter table adxx(label='x') add y num",
+            "create table adxx%sfx(label='x') as select * from clin.dm",
+            "create table adxx%sfx()(label='x') as select * from clin.dm",
+            "create table adxx%sfx%more (label='x') as select * from clin.dm",
+            "select * from (clin.dm(label='x') a join clin.ae b on a.x=b.x)",
+        ] {
+            assert_eq!(values(query), [""; 0], "{query}");
+        }
+    }
+
+    #[test]
+    fn checks_the_where_option_and_the_parentheses_that_hold_no_options() {
+        for query in [
+            "select * from clin.dm(label='x' where=(flag='BAD'))",
+            "create table adxx(where=(flag='BAD') label='x') as select * from clin.dm",
+            "select sum(flag='BAD') from clin.dm",
+            "select * from clin.dm where (label='BAD')",
+            "create table t (y num, constraint c check (flag='BAD'))",
+            "select * from clin.dm where x in (select y from clin.ae(label='x') where flag='BAD')",
+        ] {
+            assert_eq!(values(query), ["BAD"], "{query}");
+        }
+    }
+
+    #[test]
+    fn skips_the_queries_inside_a_from_clause_that_holds_macro_code() {
+        for query in [
+            "select s.renamed from (select a.renamed from adam.adx(rename=(flag=renamed)) as a) as s, \
+             work.extra as &extra_alias",
+            "select * from (select b.typo from clin.dm(keep=k) b where b.x='BAD') s, &extra",
+        ] {
+            assert_eq!(checked(&format!("proc sql; {query}; quit;")), [""; 0], "{query}");
+        }
+    }
+
+    #[test]
+    fn checks_the_on_condition_of_a_from_clause_that_holds_macro_code() {
+        let query = "select * from clin.dm a join &lib..c c on a.x in (select b.typo from clin.ae b)";
+        assert_eq!(columns(query), ["clin.dm.x", "clin.ae.typo"]);
+    }
+
+    #[test]
+    fn leaves_the_columns_that_a_rename_option_renames_unchecked() {
+        for query in [
+            "select a.renamed from adam.adx(rename=(flag=renamed)) as a",
+            "select a.flag from adam.adx(rename=(flag=renamed)) as a",
+            "select adx.renamed from adam.adx(rename=(flag=renamed))",
+            "select a.renamed from adam.adx(rename=(&old=renamed)) a",
+            "select a.renamed from adam.adx(rename=(x1-x3=y1-y3)) a",
+            "select * from clin.dm a where exists (select a.z from adam.adx(rename=(&o=n)) a)",
+        ] {
+            assert_eq!(columns(query), [""; 0], "{query}");
+        }
+        let query = "select a.renamed, a.other from adam.adx(rename=(flag=renamed)) a";
+        assert_eq!(columns(query), ["adam.adx.other"]);
+    }
+
+    #[test]
+    fn skips_an_update_insert_or_alter_statement_that_holds_macro_code() {
+        for query in [
+            "update adxx set id = case when &neg (flag='BAD') then 'Y' end",
+            "update clin.dm a set a.typo='x' where a.dtype=&v",
+            "insert into adxx set flag=case when &neg (flag='BAD') then 'Y' end",
+            "insert into adxx set flag=case when flag='BAD' then &y end",
+            "insert into adxx select a.typo from clin.dm(keep=gone) a where &p",
+            "alter table adxx add check (&neg (flag='BAD'))",
+        ] {
+            assert_eq!(checked(&format!("proc sql; {query}; quit;")), [""; 0], "{query}");
+        }
+        let program = read("proc sql; insert into adxx select a.x from clin.dm a where &p; quit;");
+        assert_eq!(program.reads.len(), 1);
+    }
+
+    #[test]
+    fn checks_a_statement_whose_table_name_a_known_let_completes() {
+        for (query, expected) in [
+            ("update &lib..dm set x=1 where flag='BAD'", "BAD"),
+            ("insert into &lib..dm select a.typo from clin.dm a", "typo"),
+            ("alter table &lib..dm add check (flag='BAD')", "BAD"),
+            ("insert into work.t select a.typo from &lib..dm a", "typo"),
+        ] {
+            assert_eq!(checked(&format!("%let lib=clin; proc sql; {query}; quit;")), [expected], "{query}");
         }
     }
 }

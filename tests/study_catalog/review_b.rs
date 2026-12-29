@@ -59,6 +59,32 @@ fn sas033_reported_for_comment_between_macro_name_and_paren_without_required_par
 }
 
 #[test]
+fn sas033_checks_required_parameters_after_macro_quoted_apostrophe() {
+    let catalog = json!({
+        "schema": 1,
+        "macros": [{
+            "name": "mxTest",
+            "parameters": [{"name": "label"}, {"name": "dataIn", "required": true}]
+        }]
+    });
+    let base = tree("review-b-macro-quoted-apostrophe", &[("catalog.json", &catalog.to_string())]);
+    let settings = json!({"macroCatalogs": ["catalog.json"]}).to_string();
+    let mut mcp = Mcp::start(&[&base], Some(&settings));
+    let supplied = mcp.ok("validate_sas", json!({"code": "%mxTest(label=%str(Subject%'s Value), dataIn=work.a)"}));
+    let missing = mcp.ok("validate_sas", json!({"code": "%mxTest(label=%str(Subject%'s Value))"}));
+    mcp.finish();
+    fs::remove_dir_all(base).unwrap();
+
+    assert!(supplied["findings"].as_array().unwrap().iter().all(|f| f["rule"] != "SAS033"), "{supplied}");
+    let sas033: Vec<_> = missing["findings"].as_array().unwrap().iter().filter(|f| f["rule"] == "SAS033").collect();
+    assert_eq!(sas033.len(), 1, "{missing}");
+    assert_eq!(sas033[0]["line"], 1, "{missing}");
+    assert_eq!(sas033[0]["column"], 1, "{missing}");
+    assert_eq!(sas033[0]["severity"], "warning", "{missing}");
+    assert!(sas033[0]["message"].as_str().unwrap().to_ascii_uppercase().contains("DATAIN"), "{missing}");
+}
+
+#[test]
 fn sas033_is_silent_on_casl_files() {
     let base = tree(
         "review-b-casl-silence",
