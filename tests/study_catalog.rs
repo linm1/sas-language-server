@@ -9,7 +9,46 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use harness::{Lsp, Mcp, check_json, check_places, finding, finding_tuples, place, run_check, tree};
+use rust_xlsxwriter::{Formula, Workbook};
 use serde_json::{Value, json};
+
+/// Writes a minimal valid synthetic specification workbook with dataset `ADXX`.
+fn write_minimal_workbook(path: &Path) {
+    let mut workbook = Workbook::new();
+
+    let ds = workbook.add_worksheet();
+    ds.set_name("Dataset Metadata").unwrap();
+    for (col, header) in ["Dataset Name", "Dataset Label", "Dataset Structure", "Class of Dataset"].iter().enumerate() {
+        ds.write_string(0, col as u16, *header).unwrap();
+    }
+    ds.write_string(1, 0, "ADXX").unwrap();
+    ds.write_string(1, 1, "Synthetic Analysis Dataset").unwrap();
+    ds.write_string(1, 2, "One record per subject").unwrap();
+    ds.write_string(1, 3, "SUBJECT LEVEL ANALYSIS DATASET").unwrap();
+
+    let vars = workbook.add_worksheet();
+    vars.set_name("Variable Metadata").unwrap();
+    let var_headers =
+        ["Dataset Name", "Variable Name", "Variable Position", "Variable Label", "Variable Type", "Length"];
+    for (col, header) in var_headers.iter().enumerate() {
+        vars.write_string(0, col as u16, *header).unwrap();
+    }
+    vars.write_string(1, 0, "ADXX").unwrap();
+    vars.write_string(1, 1, "STUDYID").unwrap();
+    vars.write_number(1, 2, 1.0).unwrap();
+    vars.write_string(1, 3, "Study Identifier").unwrap();
+    vars.write_string(1, 4, "text").unwrap();
+    vars.write_number(1, 5, 20.0).unwrap();
+
+    vars.write_string(2, 0, "ADXX").unwrap();
+    vars.write_string(2, 1, "USUBJID").unwrap();
+    vars.write_formula(2, 2, Formula::new("=C2+1").set_result("2")).unwrap();
+    vars.write_string(2, 3, "Unique Subject Identifier").unwrap();
+    vars.write_string(2, 4, "text").unwrap();
+    vars.write_number(2, 5, 40.0).unwrap();
+
+    workbook.save(path).unwrap();
+}
 
 /// A synthetic macro catalogue covering required, optional, positional, default, values and `creates` fields.
 fn standard_catalog() -> String {
@@ -88,10 +127,6 @@ fn standard_catalog() -> String {
 
 #[test]
 fn unreadable_or_unusable_catalog_warns_and_never_exits_2() {
-    // SPEC-QUESTION: Section 4 states that a catalogue that cannot be read writes a warning to stderr and never makes
-    // `check` exit 2, while section 5 states that schema != 1, non-JSON or a macro without `name` makes the file
-    // unusable with an error naming the file. This test expects unusable catalogues to follow the same non-fatal
-    // contract (warning on stderr naming the file, whole file ignored, exit code never 2).
     let cases = [
         ("missing_catalog.json", None),
         ("broken.json", Some("{not valid json")),
@@ -159,22 +194,86 @@ fn macro_catalogs_accepts_relative_paths_and_paths_outside_workspace_roots() {
 }
 
 #[test]
-fn unusable_catalog_warns_once_per_file_change_in_mcp() {
-    let base = tree("warn-once", &[("root/bad.json", "{broken"), ("root/good.sas", "data work.a; x = 1; run;\n")]);
+fn unusable_catalog_is_named_in_spec_lookup_not_checked() {
+    let base = tree(
+        "unusable-not-checked",
+        &[("root/broken_catalog.json", r#"{"schema": 2, "macros": [{"name": "mxIgnored"}]}"#)],
+    );
     let root = base.join("root");
-    let settings = json!({ "macroCatalogs": ["bad.json"] }).to_string();
+    write_minimal_workbook(&root.join("study_spec.xlsx"));
+    let settings = json!({
+        "specWorkbooks": ["study_spec.xlsx"],
+        "macroCatalogs": ["broken_catalog.json"]
+    })
+    .to_string();
+
     let mut mcp = Mcp::start(&[&root], Some(&settings));
 
+    let listing = mcp.ok("spec_lookup", json!({}));
+    let datasets = listing["datasets"].as_array().expect("datasets array");
+    assert!(datasets.iter().any(|ds| ds["name"] == "ADXX"), "{listing}");
+    let list_not_checked = listing["not_checked"].as_array().expect("not_checked array");
+    assert!(
+        list_not_checked.iter().any(|item| item.as_str().is_some_and(|s| s.contains("broken_catalog.json"))),
+        "spec_lookup listing must name the unusable catalog in not_checked: {listing}"
+    );
+
+    let detail = mcp.ok("spec_lookup", json!({ "dataset": "ADXX" }));
+    assert_eq!(detail["dataset"], "ADXX", "{detail}");
+    let detail_not_checked = detail["not_checked"].as_array().expect("not_checked array");
+    assert!(
+        detail_not_checked.iter().any(|item| item.as_str().is_some_and(|s| s.contains("broken_catalog.json"))),
+        "spec_lookup dataset detail must name the unusable catalog in not_checked: {detail}"
+    );
+
+    let stderr = mcp.finish();
+    assert!(stderr.contains("broken_catalog.json"), "expected stderr warning for broken_catalog.json:\n{stderr}");
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn unusable_catalog_warns_once_per_file_change_in_mcp() {
+    // Repeated calls without a file change emit one warning for that version.
+    let single_base =
+        tree("warn-once-single", &[("root/bad.json", "{broken"), ("root/good.sas", "data work.a; x = 1; run;\n")]);
+    let single_root = single_base.join("root");
+    let settings = json!({ "macroCatalogs": ["bad.json"] }).to_string();
+    let mut mcp = Mcp::start(&[&single_root], Some(&settings));
+    for _ in 0..3 {
+        assert_eq!(mcp.ok("validate_sas", json!({ "file": "good.sas" }))["valid"], true);
+    }
+    let stderr = mcp.finish();
+    let single_mentions = stderr.lines().filter(|line| line.contains("bad.json")).count();
+    assert_eq!(single_mentions, 1, "expected exactly one warning for one unchanged version, stderr:\n{stderr}");
+    fs::remove_dir_all(single_base).unwrap();
+
+    // Observing three unusable versions with a valid version in between emits one warning per unusable version.
+    let base = tree("warn-once", &[("root/bad.json", "{broken"), ("root/good.sas", "data work.a; x = 1; run;\n")]);
+    let root = base.join("root");
+    let mut mcp = Mcp::start(&[&root], Some(&settings));
+
+    // Version 1 holds invalid JSON.
     assert_eq!(mcp.ok("validate_sas", json!({ "file": "good.sas" }))["valid"], true);
     assert_eq!(mcp.ok("validate_sas", json!({ "file": "good.sas" }))["valid"], true);
-    // Change both file content and size so the server detects a file change.
+
+    // Version 2 holds an unsupported schema number and has a different byte size.
     fs::write(root.join("bad.json"), r#"{"schema": 99, "macros": []}"#).unwrap();
+    assert_eq!(mcp.ok("validate_sas", json!({ "file": "good.sas" }))["valid"], true);
+    assert_eq!(mcp.ok("validate_sas", json!({ "file": "good.sas" }))["valid"], true);
+
+    // Version 3 is valid and emits no warning.
+    fs::write(root.join("bad.json"), r#"{"schema": 1, "macros": [{"name": "mxOk"}]}"#).unwrap();
+    assert_eq!(mcp.ok("validate_sas", json!({ "file": "good.sas" }))["valid"], true);
+    assert_eq!(mcp.ok("validate_sas", json!({ "file": "good.sas" }))["valid"], true);
+
+    // Version 4 holds a nameless macro entry and emits one new warning.
+    fs::write(root.join("bad.json"), r#"{"schema": 1, "macros": [{"description": "missing name"}]}"#).unwrap();
     assert_eq!(mcp.ok("validate_sas", json!({ "file": "good.sas" }))["valid"], true);
     assert_eq!(mcp.ok("validate_sas", json!({ "file": "good.sas" }))["valid"], true);
 
     let stderr = mcp.finish();
     let mentions = stderr.lines().filter(|line| line.contains("bad.json")).count();
-    assert_eq!(mentions, 2, "expected one warning before the change and one after, stderr:\n{stderr}");
+    assert_eq!(mentions, 3, "expected one warning for each of the three unusable versions observed, stderr:\n{stderr}");
     fs::remove_dir_all(base).unwrap();
 }
 
@@ -247,14 +346,6 @@ fn first_description_wins_across_catalogs_and_within_one_catalog() {
 
 #[test]
 fn sas033_reports_missing_required_parameters_with_utf16_columns() {
-    // SPEC-QUESTION: Section 3's opening sentence says the rules run when `specWorkbooks` names at least one usable
-    // workbook, whereas section 4 limits `diagnostics.spec` to SAS040-SAS044 and section 5 states SAS033 runs for
-    // catalogue macros. This test runs SAS033 with `macroCatalogs` alone and with `diagnostics.spec: false`.
-    // SPEC-QUESTION: Section 3 says SAS033 is reported "at the macro name of the call". Matching SAS026 in
-    // `tests/check_cli.rs`, these expectations use the `%` column (column 11 after `/* é😀 */ `, column 1 at line
-    // start) rather than the character after `%`.
-    // SPEC-QUESTION: Line 8 tests `%mxTrimLen(dataIn=)` with an empty value. This test expects SAS033 because
-    // section 3 says "gives no value for a parameter that the catalogue marks required".
     let program = "\
 /* é😀 */ %mxTrimLen(excludeVars=USUBJID)
 %MXTRIMLEN()
@@ -295,15 +386,12 @@ fn sas033_reports_missing_required_parameters_with_utf16_columns() {
 
 #[test]
 fn sas033_reports_each_missing_required_parameter_and_skips_non_sas_files() {
-    // SPEC-QUESTION: When a single call omits two required parameters (`src` and `dst`), section 3 states "Each rule
-    // reports one finding for each name or constant at its position" and "gives no value for a parameter". This test
-    // expects two SAS033 findings on line 1, one per missing required parameter.
     let base = tree(
         "sas033-multi-and-ds2",
         &[
             ("root/catalog.json", &standard_catalog()),
             ("root/main.sas", "%mxTwoReq()\n"),
-            ("root/model.ds2", "proc ds2; data _null_; method run(); end; enddata; run;\n"),
+            ("root/model.ds2", "data _null_;\n  method run();\n    %mxTwoReq()\n  end;\nenddata;\nrun;\n"),
         ],
     );
     let root = base.join("root");
@@ -318,9 +406,44 @@ fn sas033_reports_each_missing_required_parameter_and_skips_non_sas_files() {
         "{report}"
     );
     let messages: Vec<String> = findings.iter().map(|f| f["message"].as_str().unwrap().to_ascii_uppercase()).collect();
-    assert!(messages.iter().any(|m| m.contains("SRC")), "{messages:?}");
-    assert!(messages.iter().any(|m| m.contains("DST")), "{messages:?}");
-    assert_eq!(check_places(&report, 1), [], "SAS033 must not run on non-SAS files: {report}");
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert!(messages.iter().any(|m| m.contains("SRC") && !m.contains("DST")), "{messages:?}");
+    assert!(messages.iter().any(|m| m.contains("DST") && !m.contains("SRC")), "{messages:?}");
+
+    let ds2_rules: Vec<&str> =
+        report["files"][1]["findings"].as_array().unwrap().iter().filter_map(|f| f["rule"].as_str()).collect();
+    assert!(!ds2_rules.contains(&"SAS033"), "SAS033 must not run on non-SAS files: {report}");
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn sas033_reported_through_lsp_publish_diagnostics_and_mcp_diagnose() {
+    let program = "/* é😀 */ %mxTrimLen(excludeVars=USUBJID)\n";
+    let base = tree("sas033-lsp-diagnose", &[("root/catalog.json", &standard_catalog()), ("root/main.sas", program)]);
+    let root = base.join("root");
+    let main_path = root.join("main.sas");
+
+    let lsp = Lsp::start(&root, json!({ "sasLanguageServer": { "macroCatalogs": ["catalog.json"] } }));
+    let (_, diagnostics) = lsp.open_sas(&main_path, 1, program);
+    let sas033: Vec<&Value> = diagnostics.iter().filter(|d| d["code"] == "SAS033").collect();
+    assert_eq!(sas033.len(), 1, "expected one SAS033 diagnostic in publishDiagnostics: {diagnostics:?}");
+    assert_eq!(sas033[0]["severity"], 2, "SAS033 must be an LSP warning: {sas033:?}");
+    assert_eq!(sas033[0]["range"]["start"], json!({ "line": 0, "character": 10 }), "{sas033:?}");
+    assert!(sas033[0]["message"].as_str().unwrap().to_ascii_uppercase().contains("DATAIN"), "{sas033:?}");
+    lsp.shutdown();
+
+    let settings = json!({ "macroCatalogs": ["catalog.json"] }).to_string();
+    let mut mcp = Mcp::start(&[&root], Some(&settings));
+
+    let workspace = mcp.ok("diagnose", json!({}));
+    let files = workspace["files"].as_array().expect("diagnose files array");
+    let main_entry = files.iter().find(|entry| entry["file"] == "main.sas").expect("main.sas in diagnose output");
+    assert_eq!(finding_tuples(&main_entry["findings"]), [finding("SAS033", "warning", 1, 11)], "{workspace}");
+
+    let single = mcp.ok("diagnose", json!({ "file": "main.sas" }));
+    assert_eq!(finding_tuples(&single["findings"]), [finding("SAS033", "warning", 1, 11)], "{single}");
+
+    mcp.finish();
     fs::remove_dir_all(base).unwrap();
 }
 
@@ -361,10 +484,6 @@ run;
 
 #[test]
 fn catalog_macros_affect_sas026_and_sas027_and_defer_to_workspace_and_autocall_definitions() {
-    // SPEC-QUESTION: Section 5 explicitly states that a workspace or autocall definition overrides the catalogue for
-    // SAS027, and section 6.3 states workspace/autocall comes first with `required: false`. This test also expects
-    // workspace/autocall definitions to override SAS033 (lines 5 and 7 omit `catOnly` which was required only in the
-    // catalogue).
     let catalog = json!({
         "schema": 1,
         "macros": [
@@ -489,12 +608,13 @@ fn catalog_prefix_parameter_with_ampersand_percent_or_empty_defines_nothing() {
 %mxMapAttr(dataIn=work.a, codeOutPrefix=ae_&dyn)
 %mxMapAttr(dataIn=work.a, codeOutPrefix=%mkpfx)
 %mxMapAttr(dataIn=work.a, codeOutPrefix=)
-%mxMapAttr(dataIn=work.a, optPrefix=)
+%mxMapAttr(dataIn=work.a, codeOutPrefix=, optPrefix=)
 ";
     let consumer = "\
 %put &dyn_x;
 %put &ae_dyn;
 %put &pre_x;
+%put &std_x;
 %put &totally_unknown;
 ";
     let base = tree(
@@ -515,6 +635,7 @@ fn catalog_prefix_parameter_with_ampersand_percent_or_empty_defines_nothing() {
             finding("SAS006", "warning", 2, 7),
             finding("SAS006", "warning", 3, 7),
             finding("SAS006", "warning", 4, 7),
+            finding("SAS006", "warning", 5, 7),
         ],
         "{report}"
     );
@@ -525,8 +646,6 @@ fn catalog_prefix_parameter_with_ampersand_percent_or_empty_defines_nothing() {
 
 #[test]
 fn lsp_hover_signature_help_and_completion_for_catalog_macros() {
-    // SPEC-QUESTION: Section 5 specifies hover signature form `%name(param=default, ...)`. For a keyword parameter
-    // without a default (`dataIn`), this test checks that the hover shows `dataIn=` (SAS keyword parameter syntax).
     let program = "\
 /* é😀 */ %mxTrimLen(dataIn=work.a, excludeVars=USUBJID)
 %mxPos(work.a, work.b, mode=FAST)
@@ -724,9 +843,6 @@ fn macro_lookup_returns_catalog_macro_with_exact_schema_and_defaults() {
 
 #[test]
 fn macro_lookup_prefers_workspace_and_autocall_over_catalog() {
-    // SPEC-QUESTION: For an autocall macro whose file is outside the workspace roots, CONTRACT.md says an outside
-    // autocall file gives names and signatures and nothing else. This test expects `source: "workspace"` and `file`
-    // and `line` to be null for an outside-root autocall file so outside paths are not exposed.
     let catalog = json!({
         "schema": 1,
         "macros": [
@@ -784,6 +900,7 @@ fn macro_lookup_prefers_workspace_and_autocall_over_catalog() {
     assert_eq!(auto["source"], "workspace");
     assert_eq!(auto["file"], Value::Null, "outside-root autocall path must not be leaked: {auto}");
     assert_eq!(auto["line"], Value::Null, "outside-root autocall line must not be leaked: {auto}");
+    assert_eq!(auto["description"], Value::Null, "outside-root autocall description must not be leaked: {auto}");
     assert_eq!(
         auto["parameters"],
         json!([
@@ -851,10 +968,20 @@ fn initialize_instructions_and_tool_descriptions_state_when_to_call_the_study_to
         json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "1" } }),
     );
     let instructions = init["instructions"].as_str().expect("initialize instructions is a string");
-    let expected_mentioned = ["spec_lookup", "scaffold_dataset", "macro_lookup", "validate_sas", "diagnose"];
-    for name in expected_mentioned {
-        assert!(instructions.contains(name), "initialize instructions must mention {name}:\n{instructions}");
-    }
+    let pos = |name: &str| {
+        instructions
+            .find(name)
+            .unwrap_or_else(|| panic!("initialize instructions must mention {name}:\n{instructions}"))
+    };
+    let spec_pos = pos("spec_lookup");
+    let scaffold_pos = pos("scaffold_dataset");
+    let _macro_pos = pos("macro_lookup");
+    let validate_pos = pos("validate_sas");
+    let diagnose_pos = pos("diagnose");
+    assert!(
+        spec_pos < scaffold_pos && scaffold_pos < validate_pos && validate_pos < diagnose_pos,
+        "initialize instructions must order spec_lookup before scaffold_dataset before validate_sas before diagnose:\n{instructions}"
+    );
 
     let list = mcp.result("tools/list", json!({}));
     let tools = list["tools"].as_array().expect("tools array");
@@ -941,12 +1068,6 @@ fn build_macro_catalog_script_converts_markdown_folder_to_catalog_json() {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/build_macro_catalog.py");
     assert!(script.is_file(), "expected script at {}", script.display());
 
-    // SPEC-QUESTION: Section 5 does not specify the CLI arguments of `scripts/build_macro_catalog.py`. This test
-    // invokes `python scripts/build_macro_catalog.py <markdown_dir> <output.json>` (alternatives: single argument
-    // writing to stdout, or `-o <output.json>`).
-    // SPEC-QUESTION: Section 5 does not state where macro-level `description` comes from in the Markdown file or how
-    // pipe separators are escaped inside Markdown table cells. This test places the macro description as the first
-    // paragraph under the `# macroName` heading and escapes `\|` inside table cells.
     let mx_map_attr = "\
 # mxMapAttr
 
@@ -962,6 +1083,10 @@ Map dataset attributes from metadata.
 ";
     let mx_trim_len = "\
 # mxTrimLen
+
+Overview paragraph that the Purpose section must override.
+
+## Purpose
 
 Trim the length of character variables.
 
@@ -1007,6 +1132,21 @@ Trim the length of character variables.
 
     let mut macros = generated["macros"].as_array().expect("macros array").clone();
     macros.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    // Treat optional false boolean flags (`required`, `positional`) leniently whether absent or false.
+    for mac in &mut macros {
+        for param in mac["parameters"].as_array_mut().into_iter().flatten() {
+            if let Some(obj) = param.as_object_mut() {
+                for flag in ["required", "positional"] {
+                    if let Some(val) = obj.get(flag) {
+                        assert!(val.is_boolean(), "flag {flag} must be boolean: {param}");
+                        if val == &Value::Bool(false) {
+                            obj.remove(flag);
+                        }
+                    }
+                }
+            }
+        }
+    }
     assert_eq!(
         Value::Array(macros),
         json!([

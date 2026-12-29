@@ -26,6 +26,33 @@ const WHERE_KEYWORDS: [&str; 25] = [
     "CONTAINS", "SAME", "ALSO", "KEEP", "DROP", "WHERE", "RENAME", "OBS", "FIRSTOBS", "END",
 ];
 
+const COMP_PREV_KEYWORDS: [&str; 10] = ["IF", "WHERE", "WHEN", "ON", "HAVING", "AND", "OR", "NOT", "WHILE", "UNTIL"];
+
+const COMP_NEXT_KEYWORDS: [&str; 22] = [
+    "AND",
+    "OR",
+    "THEN",
+    "ELSE",
+    "DO",
+    "WHEN",
+    "END",
+    "GROUP",
+    "ORDER",
+    "HAVING",
+    "ON",
+    "WHERE",
+    "LEFT",
+    "RIGHT",
+    "INNER",
+    "FULL",
+    "CROSS",
+    "JOIN",
+    "OUTER",
+    "UNION",
+    "EXCEPT",
+    "INTERSECT",
+];
+
 #[derive(Deserialize)]
 struct EvalConfig {
     root: String,
@@ -52,23 +79,87 @@ struct Finding {
     severity: String,
     line: usize,
     column: usize,
+    end_line: usize,
+    end_column: usize,
     message: String,
+    hint: String,
+}
+
+impl Finding {
+    fn to_json(&self) -> Value {
+        json!({
+            "rule": self.rule,
+            "severity": self.severity,
+            "line": self.line,
+            "column": self.column,
+            "end_line": self.end_line,
+            "end_column": self.end_column,
+            "message": self.message,
+            "hint": self.hint,
+        })
+    }
+}
+
+/// Column adjustment for baseline findings on the edited line after a line-preserving mutation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EditShift {
+    end_line: usize,
+    end_col: usize,
+    col_delta: isize,
+}
+
+impl EditShift {
+    fn from_span(text: &str, start: usize, end: usize, replacement: &str) -> EditShift {
+        let (start_line, start_col) = line_col_utf16(text, start);
+        let (end_line, end_col) = line_col_utf16(text, end);
+        let col_delta = if start_line == end_line {
+            replacement.encode_utf16().count() as isize - (end_col - start_col) as isize
+        } else {
+            let rep_tail = replacement.rsplit('\n').next().unwrap_or("").encode_utf16().count() as isize;
+            rep_tail - (end_col - 1) as isize
+        };
+        EditShift { end_line, end_col, col_delta }
+    }
+
+    fn shift_col(&self, line: usize, col: usize) -> usize {
+        if line == self.end_line && col >= self.end_col { (col as isize + self.col_delta).max(1) as usize } else { col }
+    }
 }
 
 #[derive(Clone, Debug)]
 struct Seed {
     class: &'static str,
     file: String,
-    line: usize,
+    anchor_line: usize,
+    mutated_line: usize,
+    call_line: Option<usize>,
     expected_rule: &'static str,
+    edit: EditShift,
     text: String,
 }
 
-#[derive(Default, Clone)]
+struct SeedScore {
+    detected: bool,
+    new_findings: Vec<(Finding, bool)>,
+}
+
+#[derive(Clone)]
 struct SpecInfo {
+    spec_enabled: bool,
     datasets: BTreeMap<String, BTreeSet<String>>,
+    dataset_librefs: BTreeMap<String, Option<BTreeSet<String>>>,
     codelists: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
-    allowed_librefs: Option<BTreeSet<String>>,
+}
+
+impl Default for SpecInfo {
+    fn default() -> Self {
+        Self {
+            spec_enabled: true,
+            datasets: BTreeMap::new(),
+            dataset_librefs: BTreeMap::new(),
+            codelists: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -90,12 +181,39 @@ enum CharKind {
     DoubleQuote,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PrevToken {
+    StmtStart,
+    AllowedOpenParen,
+    Keyword(String),
+    Other,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum NextToken {
+    StmtEnd,
+    CloseParen,
+    Word(String),
+    Other,
+}
+
 fn manifest() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
 }
 
 fn normalize_rel(path: &str) -> String {
     path.replace('\\', "/").trim_start_matches("./").to_string()
+}
+
+fn is_excluded(rel: &str, is_dir: bool, excludes: &[String]) -> bool {
+    excludes.iter().any(|ex| {
+        if ex.ends_with('/') {
+            let candidate = if is_dir { format!("{rel}/") } else { rel.to_string() };
+            candidate.starts_with(ex) || candidate.contains(&format!("/{ex}"))
+        } else {
+            rel == ex || rel.starts_with(&format!("{ex}/"))
+        }
+    })
 }
 
 fn collect_sas_files(dir: &Path, root: &Path, out: &mut Vec<String>) {
@@ -133,14 +251,7 @@ fn discover_programs(root: &Path, config: &EvalConfig) -> Vec<String> {
     let excludes: Vec<String> = config.exclude.iter().map(|e| normalize_rel(e)).collect();
     let mut unique = BTreeSet::new();
     for prog in raw {
-        let excluded = excludes.iter().any(|ex| {
-            if ex.ends_with('/') {
-                prog.starts_with(ex) || prog.contains(&format!("/{ex}"))
-            } else {
-                prog == *ex || prog.starts_with(&format!("{ex}/"))
-            }
-        });
-        if !excluded {
+        if !is_excluded(&prog, false, &excludes) {
             unique.insert(prog);
         }
     }
@@ -152,22 +263,28 @@ fn resolve_path(root: &Path, raw: &str) -> PathBuf {
     if path.is_absolute() { path.to_path_buf() } else { root.join(path) }
 }
 
-/// Rewrites relative paths inside `settings` against `root` so worker copies read the same workbooks and catalogues.
-fn absolutize_settings(root: &Path, settings: &Value) -> Value {
-    let mut out = if settings.is_object() { settings.clone() } else { json!({}) };
-    if let Some(workbooks) = out.get_mut("specWorkbooks").and_then(Value::as_array_mut) {
+fn settings_body(settings: &Value) -> &Value {
+    settings.get("sasLanguageServer").filter(|v| v.is_object()).unwrap_or(settings)
+}
+
+fn diagnostics_spec_enabled(settings: &Value) -> bool {
+    settings_body(settings).get("diagnostics").and_then(|d| d.get("spec")).and_then(Value::as_bool).unwrap_or(true)
+}
+
+fn absolutize_settings_map(root: &Path, obj: &mut serde_json::Map<String, Value>) {
+    if let Some(workbooks) = obj.get_mut("specWorkbooks").and_then(Value::as_array_mut) {
         for item in workbooks {
             if let Some(s) = item.as_str() {
                 *item = Value::String(resolve_path(root, s).to_string_lossy().into_owned());
-            } else if let Some(obj) = item.as_object_mut()
-                && let Some(s) = obj.get("path").and_then(Value::as_str)
+            } else if let Some(entry) = item.as_object_mut()
+                && let Some(s) = entry.get("path").and_then(Value::as_str)
             {
-                obj.insert("path".to_string(), Value::String(resolve_path(root, s).to_string_lossy().into_owned()));
+                entry.insert("path".to_string(), Value::String(resolve_path(root, s).to_string_lossy().into_owned()));
             }
         }
     }
     for key in ["macroCatalogs", "autocall"] {
-        if let Some(arr) = out.get_mut(key).and_then(Value::as_array_mut) {
+        if let Some(arr) = obj.get_mut(key).and_then(Value::as_array_mut) {
             for item in arr {
                 if let Some(s) = item.as_str() {
                     *item = Value::String(resolve_path(root, s).to_string_lossy().into_owned());
@@ -175,12 +292,23 @@ fn absolutize_settings(root: &Path, settings: &Value) -> Value {
             }
         }
     }
+}
+
+/// Rewrites relative paths inside `settings` against `root` so worker copies read the same workbooks and catalogues.
+fn absolutize_settings(root: &Path, settings: &Value) -> Value {
+    let mut out = if settings.is_object() { settings.clone() } else { json!({}) };
+    if let Some(obj) = out.as_object_mut() {
+        absolutize_settings_map(root, obj);
+        if let Some(nested) = obj.get_mut("sasLanguageServer").and_then(Value::as_object_mut) {
+            absolutize_settings_map(root, nested);
+        }
+    }
     out
 }
 
 fn workbook_paths(root: &Path, settings: &Value) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    for item in settings["specWorkbooks"].as_array().into_iter().flatten() {
+    for item in settings_body(settings)["specWorkbooks"].as_array().into_iter().flatten() {
         if let Some(s) = item.as_str() {
             paths.push(resolve_path(root, s));
         } else if let Some(s) = item.get("path").and_then(Value::as_str) {
@@ -190,24 +318,10 @@ fn workbook_paths(root: &Path, settings: &Value) -> Vec<PathBuf> {
     paths
 }
 
-fn allowed_librefs_from_settings(settings: &Value) -> Option<BTreeSet<String>> {
-    let workbooks = settings["specWorkbooks"].as_array()?;
-    if workbooks.is_empty() {
-        return None;
-    }
-    let mut union = BTreeSet::new();
-    for item in workbooks {
-        let librefs = item.get("librefs").and_then(Value::as_array)?;
-        if librefs.is_empty() {
-            return None;
-        }
-        for lib in librefs {
-            if let Some(s) = lib.as_str() {
-                union.insert(s.to_ascii_uppercase());
-            }
-        }
-    }
-    Some(union)
+fn workbook_item_librefs(item: &Value) -> Option<BTreeSet<String>> {
+    let librefs = item.get("librefs").and_then(Value::as_array)?;
+    let set = librefs.iter().filter_map(Value::as_str).map(str::to_ascii_uppercase).collect();
+    Some(set)
 }
 
 fn run_check_bin(bin: &Path, root: &Path, settings: &str, files: &[String]) -> Result<Value, String> {
@@ -248,6 +362,19 @@ fn run_check_bin(bin: &Path, root: &Path, settings: &str, files: &[String]) -> R
     }
 }
 
+fn parse_finding(f: &Value) -> Finding {
+    Finding {
+        rule: f["rule"].as_str().unwrap_or("").to_string(),
+        severity: f["severity"].as_str().unwrap_or("").to_string(),
+        line: f["line"].as_u64().unwrap_or(0) as usize,
+        column: f["column"].as_u64().unwrap_or(0) as usize,
+        end_line: f["end_line"].as_u64().unwrap_or(0) as usize,
+        end_column: f["end_column"].as_u64().unwrap_or(0) as usize,
+        message: f["message"].as_str().unwrap_or("").to_string(),
+        hint: f["hint"].as_str().unwrap_or("").to_string(),
+    }
+}
+
 fn check_batched(bin: &Path, root: &Path, settings: &str, files: &[String]) -> BTreeMap<String, Vec<Finding>> {
     let mut all = BTreeMap::new();
     let mut from = 0;
@@ -266,19 +393,7 @@ fn check_batched(bin: &Path, root: &Path, settings: &str, files: &[String]) -> B
             .unwrap_or_else(|error| panic!("check failed on files {from}..{to}: {error}"));
         for file in report["files"].as_array().into_iter().flatten() {
             let path = normalize_rel(file["path"].as_str().unwrap_or(""));
-            let list = file["findings"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|f| matches!(f["severity"].as_str(), Some("error" | "warning")))
-                .map(|f| Finding {
-                    rule: f["rule"].as_str().unwrap_or("").to_string(),
-                    severity: f["severity"].as_str().unwrap_or("").to_string(),
-                    line: f["line"].as_u64().unwrap_or(0) as usize,
-                    column: f["column"].as_u64().unwrap_or(0) as usize,
-                    message: f["message"].as_str().unwrap_or("").to_string(),
-                })
-                .collect();
+            let list = file["findings"].as_array().into_iter().flatten().map(parse_finding).collect();
             all.insert(path, list);
         }
         from = to;
@@ -310,7 +425,7 @@ impl McpClient {
         McpClient { child, stdin, stdout, next_id: 0 }
     }
 
-    fn call_tool(&mut self, name: &str, arguments: Value) -> (Value, usize) {
+    fn call_tool(&mut self, name: &str, arguments: Value) -> Result<(Value, usize), String> {
         self.next_id += 1;
         let id = self.next_id;
         let req = json!({
@@ -319,14 +434,20 @@ impl McpClient {
             "method": "tools/call",
             "params": { "name": name, "arguments": arguments }
         });
-        writeln!(self.stdin, "{req}").unwrap();
-        self.stdin.flush().unwrap();
+        writeln!(self.stdin, "{req}").map_err(|error| error.to_string())?;
+        self.stdin.flush().map_err(|error| error.to_string())?;
         let mut line = String::new();
-        self.stdout.read_line(&mut line).unwrap();
-        let parsed: Value = serde_json::from_str(&line).unwrap();
+        let read_bytes = self.stdout.read_line(&mut line).map_err(|error| error.to_string())?;
+        if read_bytes == 0 {
+            return Err(format!("MCP server closed stdout during {name}"));
+        }
+        let parsed: Value = serde_json::from_str(&line).map_err(|error| format!("invalid MCP JSON: {error}"))?;
+        if let Some(error) = parsed.get("error") {
+            return Err(format!("JSON-RPC error during {name}: {error}"));
+        }
         let result = parsed["result"].clone();
         let bytes = result["content"][0]["text"].as_str().map(str::len).unwrap_or(line.len());
-        (result, bytes)
+        Ok((result, bytes))
     }
 }
 
@@ -337,12 +458,59 @@ impl Drop for McpClient {
     }
 }
 
-/// Loads workbook datasets, variables and codelists through `spec_lookup`.
+/// Resolves one or more comma-separated codelist names for a variable against the `codelists` map.
+fn resolve_variable_codelists(cl_field: &str, codelists: &serde_json::Map<String, Value>) -> BTreeSet<String> {
+    let collect_key = |name: &str, out: &mut BTreeSet<String>| {
+        let entries = codelists
+            .get(name)
+            .and_then(Value::as_array)
+            .or_else(|| codelists.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).and_then(|(_, v)| v.as_array()));
+        for entry in entries.into_iter().flatten() {
+            if let Some(code) = entry["code"].as_str() {
+                out.insert(code.trim_end().to_string());
+            }
+        }
+    };
+
+    let mut codes = BTreeSet::new();
+    collect_key(cl_field.trim(), &mut codes);
+    if !codes.is_empty() {
+        return codes;
+    }
+    for part in cl_field.split(", ") {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            collect_key(trimmed, &mut codes);
+        }
+    }
+    codes
+}
+
+/// Loads workbook datasets, per-dataset defining workbook librefs, variables and codelists through `spec_lookup`.
 fn load_spec_info(bin: &Path, root: &Path, settings: &Value) -> SpecInfo {
+    let mut info = SpecInfo { spec_enabled: diagnostics_spec_enabled(settings), ..SpecInfo::default() };
+
+    // Determine which workbook defines each dataset first so each dataset takes only its defining workbook's librefs.
+    for item in settings_body(settings)["specWorkbooks"].as_array().into_iter().flatten() {
+        let wb_librefs = workbook_item_librefs(item);
+        let single_settings = json!({ "specWorkbooks": [item] }).to_string();
+        let mut single_mcp = McpClient::start(bin, root, &single_settings);
+        if let Ok((list_res, _)) = single_mcp.call_tool("spec_lookup", json!({}))
+            && list_res["isError"] == false
+        {
+            for ds in list_res["structuredContent"]["result"]["datasets"].as_array().into_iter().flatten() {
+                if let Some(ds_name) = ds["name"].as_str() {
+                    info.dataset_librefs.entry(ds_name.to_ascii_uppercase()).or_insert_with(|| wb_librefs.clone());
+                }
+            }
+        }
+    }
+
     let settings_str = settings.to_string();
-    let mut info = SpecInfo { allowed_librefs: allowed_librefs_from_settings(settings), ..SpecInfo::default() };
     let mut mcp = McpClient::start(bin, root, &settings_str);
-    let (list_res, _) = mcp.call_tool("spec_lookup", json!({}));
+    let Ok((list_res, _)) = mcp.call_tool("spec_lookup", json!({})) else {
+        return info;
+    };
     if list_res["isError"] != false {
         return info;
     }
@@ -350,27 +518,24 @@ fn load_spec_info(bin: &Path, root: &Path, settings: &Value) -> SpecInfo {
     for ds in datasets {
         let Some(ds_name) = ds["name"].as_str() else { continue };
         let ds_upper = ds_name.to_ascii_uppercase();
-        let (ds_res, _) = mcp.call_tool("spec_lookup", json!({ "dataset": ds_name }));
+        let Ok((ds_res, _)) = mcp.call_tool("spec_lookup", json!({ "dataset": ds_name })) else {
+            continue;
+        };
         if ds_res["isError"] != false {
             continue;
         }
         let body = &ds_res["structuredContent"]["result"];
         let mut vars = BTreeSet::new();
         let mut cl_map = BTreeMap::new();
-        let codelists = &body["codelists"];
+        let codelists = body["codelists"].as_object();
         for var in body["variables"].as_array().into_iter().flatten() {
             let Some(vname) = var["name"].as_str() else { continue };
             let vupper = vname.to_ascii_uppercase();
             vars.insert(vupper.clone());
-            if let Some(cl_name) = var["codelist"].as_str()
-                && let Some(entries) = codelists[cl_name].as_array()
+            if let Some(cl_field) = var["codelist"].as_str()
+                && let Some(cl_obj) = codelists
             {
-                let mut codes = BTreeSet::new();
-                for entry in entries {
-                    if let Some(code) = entry["code"].as_str() {
-                        codes.insert(code.trim_end().to_string());
-                    }
-                }
+                let codes = resolve_variable_codelists(cl_field, cl_obj);
                 if !codes.is_empty() {
                     cl_map.insert(vupper, codes);
                 }
@@ -422,15 +587,16 @@ fn find_defined_macros(roots: &[PathBuf]) -> BTreeSet<String> {
 }
 
 fn load_catalog_info(root: &Path, settings: &Value) -> CatalogInfo {
+    let body = settings_body(settings);
     let mut defined_roots = vec![root.to_path_buf()];
-    for item in settings["autocall"].as_array().into_iter().flatten() {
+    for item in body["autocall"].as_array().into_iter().flatten() {
         if let Some(s) = item.as_str() {
             defined_roots.push(resolve_path(root, s));
         }
     }
     let workspace_macros = find_defined_macros(&defined_roots);
     let mut info = CatalogInfo::default();
-    for item in settings["macroCatalogs"].as_array().into_iter().flatten() {
+    for item in body["macroCatalogs"].as_array().into_iter().flatten() {
         let Some(raw) = item.as_str() else { continue };
         let path = resolve_path(root, raw);
         let Ok(text) = fs::read_to_string(&path) else { continue };
@@ -438,11 +604,16 @@ fn load_catalog_info(root: &Path, settings: &Value) -> CatalogInfo {
         if parsed["schema"].as_u64() != Some(1) {
             continue;
         }
-        for mac in parsed["macros"].as_array().into_iter().flatten() {
-            let Some(name) = mac["name"].as_str() else { continue };
-            if name.is_empty() {
-                continue;
-            }
+        let Some(macros_arr) = parsed.get("macros").and_then(Value::as_array) else { continue };
+        // A catalogue with any macro lacking a non-empty name is unusable as a whole.
+        let all_named = macros_arr
+            .iter()
+            .all(|mac| mac.get("name").and_then(Value::as_str).is_some_and(|name| !name.trim().is_empty()));
+        if !all_named {
+            continue;
+        }
+        for mac in macros_arr {
+            let name = mac["name"].as_str().unwrap().trim();
             let upper = name.to_ascii_uppercase();
             if workspace_macros.contains(&upper) || info.macros.contains_key(&upper) {
                 continue;
@@ -471,6 +642,11 @@ fn is_ident_start(b: u8) -> bool {
 
 fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_valid_sas_ident(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty() && is_ident_start(bytes[0]) && bytes[1..].iter().all(|&b| is_ident_char(b))
 }
 
 /// Classifies every byte of a SAS source into code, comment or quoted string.
@@ -553,6 +729,14 @@ fn line_of_offset(text: &str, offset: usize) -> usize {
     text[..offset].bytes().filter(|&b| b == b'\n').count() + 1
 }
 
+fn line_col_utf16(text: &str, offset: usize) -> (usize, usize) {
+    let prefix = &text[..offset];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let line_start = prefix.rfind('\n').map_or(0, |idx| idx + 1);
+    let col = text[line_start..offset].encode_utf16().count() + 1;
+    (line, col)
+}
+
 /// Replaces the last ASCII letter of an identifier with a different ASCII letter of the same case.
 fn mutate_last_letter(ident: &str, forbidden: &BTreeSet<String>) -> Option<String> {
     let bytes = ident.as_bytes();
@@ -576,13 +760,13 @@ fn mutate_last_letter(ident: &str, forbidden: &BTreeSet<String>) -> Option<Strin
     None
 }
 
-fn is_spec_libref(lib_upper: &str, allowed: &Option<BTreeSet<String>>) -> bool {
+fn is_spec_libref_for_dataset(ds_upper: &str, lib_upper: &str, spec: &SpecInfo) -> bool {
     if matches!(lib_upper, "WORK" | "SASHELP" | "SASUSER") {
         return false;
     }
-    match allowed {
-        Some(set) => set.contains(lib_upper),
-        None => true,
+    match spec.dataset_librefs.get(ds_upper) {
+        Some(Some(allowed)) => allowed.contains(lib_upper),
+        Some(None) | None => true,
     }
 }
 
@@ -614,6 +798,17 @@ fn skip_ws_and_comments(bytes: &[u8], kinds: &[CharKind], mut i: usize) -> usize
     i
 }
 
+fn skip_ws_and_comments_back(bytes: &[u8], kinds: &[CharKind], floor: usize, mut i: usize) -> Option<usize> {
+    while i > floor {
+        i -= 1;
+        if kinds[i] == CharKind::Comment || (kinds[i] == CharKind::Code && bytes[i].is_ascii_whitespace()) {
+            continue;
+        }
+        return Some(i);
+    }
+    None
+}
+
 fn read_ident(text: &str, kinds: &[CharKind], start: usize) -> Option<(usize, usize)> {
     let bytes = text.as_bytes();
     if start >= bytes.len() || kinds[start] != CharKind::Code || !is_ident_start(bytes[start]) {
@@ -631,12 +826,18 @@ fn has_macro_trigger(bytes: &[u8], kinds: &[CharKind], start: usize, end: usize)
         .any(|i| matches!(kinds[i], CharKind::Code | CharKind::DoubleQuote) && (bytes[i] == b'&' || bytes[i] == b'%'))
 }
 
+struct SeedLocation {
+    anchor_line: usize,
+    mutated_line: usize,
+    call_line: Option<usize>,
+}
+
 fn make_replacement_seed(
     class: &'static str,
     file: &str,
     expected_rule: &'static str,
     text: &str,
-    anchor_line: usize,
+    location: SeedLocation,
     span: (usize, usize),
     replacement: &str,
 ) -> Option<Seed> {
@@ -651,12 +852,155 @@ fn make_replacement_seed(
     if mutated == text || mutated.lines().count() != text.lines().count() {
         return None;
     }
-    Some(Seed { class, file: file.to_string(), line: anchor_line, expected_rule, text: mutated })
+    let edit = EditShift::from_span(text, start, end, replacement);
+    Some(Seed {
+        class,
+        file: file.to_string(),
+        anchor_line: location.anchor_line,
+        mutated_line: location.mutated_line,
+        call_line: location.call_line,
+        expected_rule,
+        edit,
+        text: mutated,
+    })
+}
+
+/// Collects single top-level `%LET` assignments whose value is a one-level or two-level SAS name without `&` or `%`.
+fn collect_single_lets(text: &str, kinds: &[CharKind]) -> BTreeMap<String, String> {
+    let bytes = text.as_bytes();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut values: BTreeMap<String, String> = BTreeMap::new();
+    let mut macro_depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        if kinds[i] == CharKind::Code
+            && bytes[i] == b'%'
+            && let Some((ns, ne)) = read_ident(text, kinds, i + 1)
+        {
+            let word = text[ns..ne].to_ascii_uppercase();
+            if word == "MACRO" {
+                macro_depth += 1;
+                i = ne;
+                continue;
+            }
+            if word == "MEND" {
+                macro_depth = macro_depth.saturating_sub(1);
+                i = ne;
+                continue;
+            }
+            if word == "LET" && macro_depth == 0 {
+                let name_start = skip_ws_and_comments(bytes, kinds, ne);
+                if let Some((vs, ve)) = read_ident(text, kinds, name_start) {
+                    let var_upper = text[vs..ve].to_ascii_uppercase();
+                    let eq = skip_ws_and_comments(bytes, kinds, ve);
+                    if eq < bytes.len() && kinds[eq] == CharKind::Code && bytes[eq] == b'=' {
+                        let mut end = eq + 1;
+                        let mut raw = String::new();
+                        while end < bytes.len() && !(kinds[end] == CharKind::Code && bytes[end] == b';') {
+                            if kinds[end] != CharKind::Comment {
+                                raw.push(bytes[end] as char);
+                            }
+                            end += 1;
+                        }
+                        *counts.entry(var_upper.clone()).or_default() += 1;
+                        values.insert(var_upper, raw.trim().to_string());
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+            i = ne;
+            continue;
+        }
+        i += 1;
+    }
+
+    let mut resolved = BTreeMap::new();
+    for (name, count) in counts {
+        if count != 1 {
+            continue;
+        }
+        let val = &values[&name];
+        if val.contains('&') || val.contains('%') {
+            continue;
+        }
+        let valid = match val.split_once('.') {
+            Some((a, b)) => !b.contains('.') && is_valid_sas_ident(a) && is_valid_sas_ident(b),
+            None => is_valid_sas_ident(val),
+        };
+        if valid {
+            resolved.insert(name, val.clone());
+        }
+    }
+    resolved
+}
+
+/// Reads a one-level or two-level dataset name starting at `start` and resolves single top-level `%LET` references.
+fn read_dataset_name(
+    text: &str,
+    kinds: &[CharKind],
+    start: usize,
+    limit: usize,
+    lets: &BTreeMap<String, String>,
+) -> Option<(Option<String>, String, usize)> {
+    let bytes = text.as_bytes();
+    if start >= limit || kinds[start] != CharKind::Code {
+        return None;
+    }
+    if !(is_ident_start(bytes[start]) || bytes[start] == b'&') {
+        return None;
+    }
+    let mut end = start;
+    while end < limit
+        && kinds[end] == CharKind::Code
+        && (is_ident_char(bytes[end]) || bytes[end] == b'.' || bytes[end] == b'&' || bytes[end] == b'%')
+    {
+        end += 1;
+    }
+    let raw = &text[start..end];
+    if raw.contains('%') {
+        return None;
+    }
+    let mut expanded = String::with_capacity(raw.len());
+    let rbytes = raw.as_bytes();
+    let mut i = 0;
+    while i < rbytes.len() {
+        if rbytes[i] == b'&' {
+            let mut j = i + 1;
+            if j < rbytes.len() && is_ident_start(rbytes[j]) {
+                j += 1;
+                while j < rbytes.len() && is_ident_char(rbytes[j]) {
+                    j += 1;
+                }
+                let var_name = raw[i + 1..j].to_ascii_uppercase();
+                let val = lets.get(&var_name)?;
+                expanded.push_str(val);
+                if j < rbytes.len() && rbytes[j] == b'.' {
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+            return None;
+        }
+        expanded.push(rbytes[i] as char);
+        i += 1;
+    }
+    if expanded.contains('&') || expanded.contains('%') {
+        return None;
+    }
+    match expanded.split_once('.') {
+        Some((lib, ds)) if !ds.contains('.') && is_valid_sas_ident(lib) && is_valid_sas_ident(ds) => {
+            Some((Some(lib.to_ascii_uppercase()), ds.to_ascii_uppercase(), end))
+        }
+        None if is_valid_sas_ident(&expanded) => Some((None, expanded.to_ascii_uppercase(), end)),
+        _ => None,
+    }
 }
 
 /// Generates `spec_variable` seeds that expect SAS040.
 fn seed_spec_variables(file: &str, text: &str, kinds: &[CharKind], spec: &SpecInfo) -> Vec<Seed> {
-    if spec.datasets.is_empty() {
+    if !spec.spec_enabled || spec.datasets.is_empty() {
         return Vec::new();
     }
     let bytes = text.as_bytes();
@@ -699,7 +1043,7 @@ fn seed_spec_variables(file: &str, text: &str, kinds: &[CharKind], spec: &SpecIn
         };
         let lib_upper = text[lstart..lend].to_ascii_uppercase();
         let ds_upper = text[dstart..dend].to_ascii_uppercase();
-        if !is_spec_libref(&lib_upper, &spec.allowed_librefs) {
+        if !is_spec_libref_for_dataset(&ds_upper, &lib_upper, spec) {
             i = dend;
             continue;
         }
@@ -771,7 +1115,7 @@ fn seed_spec_variables(file: &str, text: &str, kinds: &[CharKind], spec: &SpecIn
                             file,
                             "SAS040",
                             text,
-                            line,
+                            SeedLocation { anchor_line: line, mutated_line: line, call_line: None },
                             (vstart, vend),
                             &mutated_name,
                         ) {
@@ -829,7 +1173,7 @@ fn seed_spec_variables(file: &str, text: &str, kinds: &[CharKind], spec: &SpecIn
                                 file,
                                 "SAS040",
                                 text,
-                                line,
+                                SeedLocation { anchor_line: line, mutated_line: line, call_line: None },
                                 (vstart, vend),
                                 &mutated_name,
                             ) {
@@ -851,57 +1195,164 @@ fn seed_spec_variables(file: &str, text: &str, kinds: &[CharKind], spec: &SpecIn
 /// Finds workbook datasets that a program targets or spec-references and returns the union of codelists per variable.
 fn program_codelists(text: &str, kinds: &[CharKind], spec: &SpecInfo) -> BTreeMap<String, BTreeSet<String>> {
     let bytes = text.as_bytes();
+    let lets = collect_single_lets(text, kinds);
     let mut referenced = BTreeSet::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if kinds[i] != CharKind::Code || !is_ident_start(bytes[i]) {
-            i += 1;
-            continue;
+
+    let mut stmt_start = 0;
+    while stmt_start < bytes.len() {
+        let mut stmt_end = stmt_start;
+        while stmt_end < bytes.len() && !(kinds[stmt_end] == CharKind::Code && bytes[stmt_end] == b';') {
+            stmt_end += 1;
         }
-        let Some((wstart, wend)) = read_ident(text, kinds, i) else {
-            i += 1;
-            continue;
-        };
-        let word = text[wstart..wend].to_ascii_uppercase();
-        if wend < bytes.len()
-            && kinds[wend] == CharKind::Code
-            && bytes[wend] == b'.'
-            && let Some((dstart, dend)) = read_ident(text, kinds, wend + 1)
-        {
-            let ds_upper = text[dstart..dend].to_ascii_uppercase();
-            if spec.datasets.contains_key(&ds_upper) && is_spec_libref(&word, &spec.allowed_librefs) {
-                referenced.insert(ds_upper);
-            }
-            i = dend;
-            continue;
-        }
-        if matches!(word.as_str(), "DATA" | "OUT" | "TABLE") {
-            let mut cursor = skip_ws_and_comments(bytes, kinds, wend);
-            if word == "OUT" {
-                if cursor < bytes.len() && kinds[cursor] == CharKind::Code && bytes[cursor] == b'=' {
-                    cursor = skip_ws_and_comments(bytes, kinds, cursor + 1);
-                } else {
-                    i = wend;
-                    continue;
+        let first = skip_ws_and_comments(bytes, kinds, stmt_start);
+        if let Some((fs, fe)) = read_ident(text, kinds, first) {
+            let first_word = text[fs..fe].to_ascii_uppercase();
+            let after_first = skip_ws_and_comments(bytes, kinds, fe);
+
+            if first_word == "DATA" && (after_first >= stmt_end || bytes[after_first] != b'=') {
+                // DATA statement outputs are targets regardless of libref.
+                let mut cur = after_first;
+                while cur < stmt_end {
+                    cur = skip_ws_and_comments(bytes, kinds, cur);
+                    if cur >= stmt_end || (kinds[cur] == CharKind::Code && bytes[cur] == b'/') {
+                        break;
+                    }
+                    if kinds[cur] == CharKind::Code && bytes[cur] == b'(' {
+                        if let Some(close) = find_matching_paren(bytes, kinds, cur) {
+                            cur = close + 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    if let Some((_, ds, end)) = read_dataset_name(text, kinds, cur, stmt_end, &lets) {
+                        let after = skip_ws_and_comments(bytes, kinds, end);
+                        if after < stmt_end && kinds[after] == CharKind::Code && bytes[after] == b'=' {
+                            // Skip DATA statement option such as `pgm=`.
+                            cur = after + 1;
+                            continue;
+                        }
+                        if spec.datasets.contains_key(&ds) {
+                            referenced.insert(ds);
+                        }
+                        cur = end;
+                    } else {
+                        cur += 1;
+                    }
                 }
-            }
-            if let Some((n1s, n1e)) = read_ident(text, kinds, cursor) {
-                if n1e < bytes.len() && kinds[n1e] == CharKind::Code && bytes[n1e] == b'.' {
-                    if let Some((n2s, n2e)) = read_ident(text, kinds, n1e + 1) {
-                        let ds_upper = text[n2s..n2e].to_ascii_uppercase();
-                        if spec.datasets.contains_key(&ds_upper) {
-                            referenced.insert(ds_upper);
+            } else if matches!(first_word.as_str(), "SET" | "MERGE" | "UPDATE" | "MODIFY") {
+                // DATA step input statements list one or more datasets before any statement option.
+                let mut cur = after_first;
+                while cur < stmt_end {
+                    cur = skip_ws_and_comments(bytes, kinds, cur);
+                    if cur >= stmt_end {
+                        break;
+                    }
+                    if kinds[cur] == CharKind::Code && bytes[cur] == b'(' {
+                        if let Some(close) = find_matching_paren(bytes, kinds, cur) {
+                            cur = close + 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    if let Some((lib, ds, end)) = read_dataset_name(text, kinds, cur, stmt_end, &lets) {
+                        let after = skip_ws_and_comments(bytes, kinds, end);
+                        if after < stmt_end && kinds[after] == CharKind::Code && bytes[after] == b'=' {
+                            // Skip SET/MERGE statement options such as `end=eof` or `nobs=n`.
+                            let val_start = skip_ws_and_comments(bytes, kinds, after + 1);
+                            cur = read_ident(text, kinds, val_start).map_or(val_start, |(_, ve)| ve);
+                            continue;
+                        }
+                        if let Some(lib_upper) = lib
+                            && spec.datasets.contains_key(&ds)
+                            && is_spec_libref_for_dataset(&ds, &lib_upper, spec)
+                        {
+                            referenced.insert(ds);
+                        }
+                        cur = end;
+                    } else {
+                        cur += 1;
+                    }
+                }
+            } else {
+                // Scan PROC statements and SQL queries for CREATE TABLE, FROM, JOIN, DATA=, BASE=, COMPARE= and OUT=.
+                let is_proc_stmt = first_word == "PROC";
+                let mut i = first;
+                while i < stmt_end {
+                    if kinds[i] != CharKind::Code || !is_ident_start(bytes[i]) {
+                        i += 1;
+                        continue;
+                    }
+                    let Some((ws, we)) = read_ident(text, kinds, i) else {
+                        i += 1;
+                        continue;
+                    };
+                    let prev_is_dot = ws > stmt_start && bytes[ws - 1] == b'.';
+                    if prev_is_dot {
+                        i = we;
+                        continue;
+                    }
+                    let word = text[ws..we].to_ascii_uppercase();
+                    let after = skip_ws_and_comments(bytes, kinds, we);
+
+                    if word == "CREATE" {
+                        if let Some((ts, te)) = read_ident(text, kinds, after)
+                            && text[ts..te].eq_ignore_ascii_case("TABLE")
+                        {
+                            let ds_pos = skip_ws_and_comments(bytes, kinds, te);
+                            if let Some((_, ds, end)) = read_dataset_name(text, kinds, ds_pos, stmt_end, &lets) {
+                                if spec.datasets.contains_key(&ds) {
+                                    referenced.insert(ds);
+                                }
+                                i = end;
+                                continue;
+                            }
+                        }
+                    } else if matches!(word.as_str(), "FROM" | "JOIN") {
+                        if let Some((lib, ds, end)) = read_dataset_name(text, kinds, after, stmt_end, &lets) {
+                            if let Some(lib_upper) = lib
+                                && spec.datasets.contains_key(&ds)
+                                && is_spec_libref_for_dataset(&ds, &lib_upper, spec)
+                            {
+                                referenced.insert(ds);
+                            }
+                            i = end;
+                            continue;
+                        }
+                    } else if (word == "DATA" || (is_proc_stmt && matches!(word.as_str(), "BASE" | "COMPARE")))
+                        && after < stmt_end
+                        && kinds[after] == CharKind::Code
+                        && bytes[after] == b'='
+                    {
+                        let ds_pos = skip_ws_and_comments(bytes, kinds, after + 1);
+                        if let Some((lib, ds, end)) = read_dataset_name(text, kinds, ds_pos, stmt_end, &lets) {
+                            if let Some(lib_upper) = lib
+                                && spec.datasets.contains_key(&ds)
+                                && is_spec_libref_for_dataset(&ds, &lib_upper, spec)
+                            {
+                                referenced.insert(ds);
+                            }
+                            i = end;
+                            continue;
+                        }
+                    } else if word == "OUT"
+                        && after < stmt_end
+                        && kinds[after] == CharKind::Code
+                        && bytes[after] == b'='
+                    {
+                        let ds_pos = skip_ws_and_comments(bytes, kinds, after + 1);
+                        if let Some((_, ds, end)) = read_dataset_name(text, kinds, ds_pos, stmt_end, &lets) {
+                            if spec.datasets.contains_key(&ds) {
+                                referenced.insert(ds);
+                            }
+                            i = end;
+                            continue;
                         }
                     }
-                } else {
-                    let ds_upper = text[n1s..n1e].to_ascii_uppercase();
-                    if spec.datasets.contains_key(&ds_upper) {
-                        referenced.insert(ds_upper);
-                    }
+                    i = we;
                 }
             }
         }
-        i = wend;
+        stmt_start = stmt_end + 1;
     }
 
     let mut union: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -941,25 +1392,169 @@ fn mutate_quoted_code(raw_inner: &str, allowed_codes: &BTreeSet<String>) -> Opti
     None
 }
 
+/// Classifies the token immediately before `pos` within `stmt_start..pos`.
+fn prev_token_before(text: &str, kinds: &[CharKind], stmt_start: usize, pos: usize) -> PrevToken {
+    let bytes = text.as_bytes();
+    let Some(p) = skip_ws_and_comments_back(bytes, kinds, stmt_start, pos) else {
+        return PrevToken::StmtStart;
+    };
+    if kinds[p] != CharKind::Code {
+        return PrevToken::Other;
+    }
+    if bytes[p] == b'(' {
+        let Some(before_paren) = skip_ws_and_comments_back(bytes, kinds, stmt_start, p) else {
+            return PrevToken::AllowedOpenParen;
+        };
+        if kinds[before_paren] != CharKind::Code {
+            return PrevToken::Other;
+        }
+        if bytes[before_paren] == b'(' {
+            return PrevToken::AllowedOpenParen;
+        }
+        if bytes[before_paren] == b'=' {
+            if let Some(before_eq) = skip_ws_and_comments_back(bytes, kinds, stmt_start, before_paren)
+                && kinds[before_eq] == CharKind::Code
+                && is_ident_char(bytes[before_eq])
+            {
+                let mut start = before_eq;
+                while start > stmt_start && kinds[start - 1] == CharKind::Code && is_ident_char(bytes[start - 1]) {
+                    start -= 1;
+                }
+                let prev_dot = start > stmt_start && bytes[start - 1] == b'.';
+                if !prev_dot && text[start..=before_eq].eq_ignore_ascii_case("WHERE") {
+                    return PrevToken::AllowedOpenParen;
+                }
+            }
+            return PrevToken::Other;
+        }
+        if is_ident_char(bytes[before_paren]) {
+            let mut start = before_paren;
+            while start > stmt_start && kinds[start - 1] == CharKind::Code && is_ident_char(bytes[start - 1]) {
+                start -= 1;
+            }
+            let prev_dot = start > stmt_start && bytes[start - 1] == b'.';
+            let word = text[start..=before_paren].to_ascii_uppercase();
+            if !prev_dot && COMP_PREV_KEYWORDS.contains(&word.as_str()) {
+                return PrevToken::AllowedOpenParen;
+            }
+        }
+        return PrevToken::Other;
+    }
+    if is_ident_char(bytes[p]) {
+        let mut start = p;
+        while start > stmt_start && kinds[start - 1] == CharKind::Code && is_ident_char(bytes[start - 1]) {
+            start -= 1;
+        }
+        let prev_dot = start > stmt_start && bytes[start - 1] == b'.';
+        if !prev_dot && is_ident_start(bytes[start]) {
+            return PrevToken::Keyword(text[start..=p].to_ascii_uppercase());
+        }
+    }
+    PrevToken::Other
+}
+
+/// Classifies the token immediately after `pos` within `pos..stmt_end`.
+fn next_token_after(text: &str, kinds: &[CharKind], pos: usize, stmt_end: usize) -> NextToken {
+    let bytes = text.as_bytes();
+    let p = skip_ws_and_comments(bytes, kinds, pos);
+    if p >= stmt_end {
+        return NextToken::StmtEnd;
+    }
+    if kinds[p] != CharKind::Code {
+        return NextToken::Other;
+    }
+    if bytes[p] == b')' {
+        return NextToken::CloseParen;
+    }
+    if let Some((ns, ne)) = read_ident(text, kinds, p) {
+        return NextToken::Word(text[ns..ne].to_ascii_uppercase());
+    }
+    NextToken::Other
+}
+
+fn is_valid_comp_next(next: &NextToken) -> bool {
+    matches!(next, NextToken::StmtEnd | NextToken::CloseParen)
+        || matches!(next, NextToken::Word(word) if COMP_NEXT_KEYWORDS.contains(&word.as_str()))
+}
+
+/// Checks that `open..close` contains only quoted string literals and optional commas.
+fn collect_pure_quoted_in_list(
+    bytes: &[u8],
+    kinds: &[CharKind],
+    open: usize,
+    close: usize,
+) -> Option<Vec<(usize, usize)>> {
+    let mut quotes = Vec::new();
+    let mut q = open + 1;
+    while q < close {
+        q = skip_ws_and_comments(bytes, kinds, q);
+        if q >= close {
+            break;
+        }
+        if kinds[q] == CharKind::Code && bytes[q] == b',' {
+            q += 1;
+            continue;
+        }
+        if matches!(kinds[q], CharKind::SingleQuote | CharKind::DoubleQuote) {
+            let qkind = kinds[q];
+            let mut qend = q + 1;
+            while qend < close && kinds[qend] == qkind {
+                qend += 1;
+            }
+            if qend < q + 2 {
+                return None;
+            }
+            quotes.push((q, qend));
+            q = qend;
+            continue;
+        }
+        // Any operator, identifier, number or nested expression inside IN (...) disqualifies the list.
+        return None;
+    }
+    if quotes.is_empty() { None } else { Some(quotes) }
+}
+
 /// Generates `codelist_value` seeds that expect SAS041.
 fn seed_codelist_values(file: &str, text: &str, kinds: &[CharKind], spec: &SpecInfo) -> Vec<Seed> {
+    if !spec.spec_enabled || spec.datasets.is_empty() {
+        return Vec::new();
+    }
     let codelists = program_codelists(text, kinds, spec);
     if codelists.is_empty() {
         return Vec::new();
     }
     let bytes = text.as_bytes();
     let mut seeds = Vec::new();
+    let mut in_data_step = false;
     let mut stmt_start = 0;
     while stmt_start < bytes.len() {
         let mut stmt_end = stmt_start;
         while stmt_end < bytes.len() && !(kinds[stmt_end] == CharKind::Code && bytes[stmt_end] == b';') {
             stmt_end += 1;
         }
+        let first = skip_ws_and_comments(bytes, kinds, stmt_start);
+        let first_word = read_ident(text, kinds, first).map(|(s, e)| (text[s..e].to_ascii_uppercase(), e));
+        if let Some((ref word, fe)) = first_word {
+            let after_first = skip_ws_and_comments(bytes, kinds, fe);
+            if word == "DATA" && (after_first >= stmt_end || bytes[after_first] != b'=') {
+                in_data_step = true;
+            } else if matches!(word.as_str(), "PROC" | "RUN" | "QUIT" | "DATALINES" | "CARDS" | "DATALINES4" | "CARDS4")
+            {
+                in_data_step = false;
+            }
+        } else if first < stmt_end
+            && kinds[first] == CharKind::Code
+            && bytes[first] == b'%'
+            && let Some((ms, me)) = read_ident(text, kinds, first + 1)
+            && matches!(text[ms..me].to_ascii_uppercase().as_str(), "MACRO" | "MEND")
+        {
+            in_data_step = false;
+        }
+
         if !has_macro_trigger(bytes, kinds, stmt_start, stmt_end) {
-            let first = skip_ws_and_comments(bytes, kinds, stmt_start);
-            let skip_stmt = read_ident(text, kinds, first).is_some_and(|(s, e)| {
+            let skip_stmt = first_word.as_ref().is_some_and(|(w, _)| {
                 matches!(
-                    text[s..e].to_ascii_uppercase().as_str(),
+                    w.as_str(),
                     "LABEL" | "FORMAT" | "LENGTH" | "ATTRIB" | "TITLE" | "FOOTNOTE" | "ODS" | "FILENAME" | "LIBNAME"
                 )
             });
@@ -979,13 +1574,57 @@ fn seed_codelist_values(file: &str, text: &str, kinds: &[CharKind], spec: &SpecI
                         i = vend;
                         continue;
                     }
+
+                    // Determine whether this is `V` or `alias.V` and find the start of the variable expression.
+                    let (lhs_start, is_aliased) =
+                        if vstart > stmt_start && kinds[vstart - 1] == CharKind::Code && bytes[vstart - 1] == b'.' {
+                            let dot = vstart - 1;
+                            if dot > stmt_start && kinds[dot - 1] == CharKind::Code && is_ident_char(bytes[dot - 1]) {
+                                let mut astart = dot - 1;
+                                while astart > stmt_start
+                                    && kinds[astart - 1] == CharKind::Code
+                                    && is_ident_char(bytes[astart - 1])
+                                {
+                                    astart -= 1;
+                                }
+                                let alias_prev_dot = astart > stmt_start && bytes[astart - 1] == b'.';
+                                let alias = text[astart..dot].to_ascii_uppercase();
+                                if alias_prev_dot
+                                    || !is_ident_start(bytes[astart])
+                                    || matches!(alias.as_str(), "FIRST" | "LAST")
+                                {
+                                    i = vend;
+                                    continue;
+                                }
+                                (astart, true)
+                            } else {
+                                i = vend;
+                                continue;
+                            }
+                        } else {
+                            (vstart, false)
+                        };
+
+                    let prev = prev_token_before(text, kinds, stmt_start, lhs_start);
+                    let is_assign_ctx = in_data_step
+                        && !is_aliased
+                        && (prev == PrevToken::StmtStart
+                            || matches!(&prev, PrevToken::Keyword(k) if matches!(k.as_str(), "THEN" | "ELSE")));
+                    let is_comp_ctx = prev == PrevToken::AllowedOpenParen
+                        || matches!(&prev, PrevToken::Keyword(k) if COMP_PREV_KEYWORDS.contains(&k.as_str()));
+                    if !is_assign_ctx && !is_comp_ctx {
+                        i = vend;
+                        continue;
+                    }
+
                     let after_v = skip_ws_and_comments(bytes, kinds, vend);
                     if after_v >= stmt_end {
                         i = vend;
                         continue;
                     }
-                    // Handle `V in ('A', 'B')` and `V not in ('A', 'B')`.
-                    if let Some((os, oe)) = read_ident(text, kinds, after_v) {
+
+                    // Handle `V in ('A', 'B')` and `V not in ('A', 'B')` in comparison contexts.
+                    if is_comp_ctx && let Some((os, oe)) = read_ident(text, kinds, after_v) {
                         let op_word = text[os..oe].to_ascii_uppercase();
                         let in_after = if op_word == "IN" {
                             Some(oe)
@@ -1005,36 +1644,28 @@ fn seed_codelist_values(file: &str, text: &str, kinds: &[CharKind], spec: &SpecI
                                 && let Some(close) = find_matching_paren(bytes, kinds, open)
                                 && close < stmt_end
                             {
-                                let mut q = open + 1;
-                                while q < close {
-                                    if matches!(kinds[q], CharKind::SingleQuote | CharKind::DoubleQuote) {
-                                        let qkind = kinds[q];
-                                        let mut qend = q + 1;
-                                        while qend < close && kinds[qend] == qkind {
-                                            qend += 1;
-                                        }
-                                        if qend >= q + 2 {
-                                            let inner = &text[q + 1..qend - 1];
-                                            if !inner.as_bytes().contains(&bytes[q])
-                                                && let Some(mutated) = mutate_quoted_code(inner, &codelists[&var_upper])
-                                            {
-                                                let line = line_of_offset(text, q);
-                                                if let Some(seed) = make_replacement_seed(
-                                                    "codelist_value",
-                                                    file,
-                                                    "SAS041",
-                                                    text,
-                                                    line,
-                                                    (q + 1, qend - 1),
-                                                    &mutated,
-                                                ) {
-                                                    seeds.push(seed);
-                                                }
+                                let after_close = next_token_after(text, kinds, close + 1, stmt_end);
+                                if is_valid_comp_next(&after_close)
+                                    && let Some(quotes) = collect_pure_quoted_in_list(bytes, kinds, open, close)
+                                {
+                                    for (q, qend) in quotes {
+                                        let inner = &text[q + 1..qend - 1];
+                                        if !inner.as_bytes().contains(&bytes[q])
+                                            && let Some(mutated) = mutate_quoted_code(inner, &codelists[&var_upper])
+                                        {
+                                            let line = line_of_offset(text, q);
+                                            if let Some(seed) = make_replacement_seed(
+                                                "codelist_value",
+                                                file,
+                                                "SAS041",
+                                                text,
+                                                SeedLocation { anchor_line: line, mutated_line: line, call_line: None },
+                                                (q + 1, qend - 1),
+                                                &mutated,
+                                            ) {
+                                                seeds.push(seed);
                                             }
                                         }
-                                        q = qend;
-                                    } else {
-                                        q += 1;
                                     }
                                 }
                                 i = close + 1;
@@ -1043,18 +1674,30 @@ fn seed_codelist_values(file: &str, text: &str, kinds: &[CharKind], spec: &SpecI
                         }
                     }
 
-                    let op_end = if bytes[after_v] == b'=' {
-                        Some(after_v + 1)
+                    // Handle `=`, `EQ`, `^=`, `~=`, `¬=`, `NE` comparisons and `V = 'const';` DATA step assignments.
+                    let (op_is_eq, op_end) = if bytes[after_v] == b'=' {
+                        (true, Some(after_v + 1))
                     } else if after_v + 1 < stmt_end
                         && matches!(bytes[after_v], b'^' | b'~')
                         && bytes[after_v + 1] == b'='
                     {
-                        Some(after_v + 2)
+                        (false, Some(after_v + 2))
+                    } else if after_v + 2 < stmt_end
+                        && bytes[after_v] == 0xC2
+                        && bytes[after_v + 1] == 0xAC
+                        && bytes[after_v + 2] == b'='
+                    {
+                        (false, Some(after_v + 3))
                     } else if let Some((os, oe)) = read_ident(text, kinds, after_v) {
-                        if matches!(text[os..oe].to_ascii_uppercase().as_str(), "EQ" | "NE") { Some(oe) } else { None }
+                        if matches!(text[os..oe].to_ascii_uppercase().as_str(), "EQ" | "NE") {
+                            (false, Some(oe))
+                        } else {
+                            (false, None)
+                        }
                     } else {
-                        None
+                        (false, None)
                     };
+
                     if let Some(after_op) = op_end {
                         let qstart = skip_ws_and_comments(bytes, kinds, after_op);
                         if qstart < stmt_end && matches!(kinds[qstart], CharKind::SingleQuote | CharKind::DoubleQuote) {
@@ -1063,12 +1706,13 @@ fn seed_codelist_values(file: &str, text: &str, kinds: &[CharKind], spec: &SpecI
                             while qend < stmt_end && kinds[qend] == qkind {
                                 qend += 1;
                             }
-                            let after_q = skip_ws_and_comments(bytes, kinds, qend);
-                            let followed_by_concat = after_q + 1 < stmt_end
-                                && kinds[after_q] == CharKind::Code
-                                && bytes[after_q] == b'|'
-                                && bytes[after_q + 1] == b'|';
-                            if qend >= qstart + 2 && !followed_by_concat {
+                            let next = next_token_after(text, kinds, qend, stmt_end);
+                            let rhs_valid = if is_comp_ctx {
+                                is_valid_comp_next(&next)
+                            } else {
+                                is_assign_ctx && op_is_eq && next == NextToken::StmtEnd
+                            };
+                            if qend >= qstart + 2 && rhs_valid {
                                 let inner = &text[qstart + 1..qend - 1];
                                 let quote_byte = bytes[qstart];
                                 if !inner.as_bytes().contains(&quote_byte)
@@ -1080,7 +1724,7 @@ fn seed_codelist_values(file: &str, text: &str, kinds: &[CharKind], spec: &SpecI
                                         file,
                                         "SAS041",
                                         text,
-                                        line,
+                                        SeedLocation { anchor_line: line, mutated_line: line, call_line: None },
                                         (qstart + 1, qend - 1),
                                         &mutated_inner,
                                     ) {
@@ -1149,10 +1793,7 @@ fn is_bare_macro_expansion_arg(text: &str, kinds: &[CharKind], start: usize, end
     if s >= end {
         return false;
     }
-    if kinds[s] == CharKind::Code && (bytes[s] == b'&' || bytes[s] == b'%') {
-        return true;
-    }
-    false
+    kinds[s] == CharKind::Code && (bytes[s] == b'&' || bytes[s] == b'%')
 }
 
 /// Generates `catalog_keyword` (SAS027) and `catalog_required` (SAS033) seeds.
@@ -1193,7 +1834,7 @@ fn seed_catalog_calls(file: &str, text: &str, kinds: &[CharKind], catalog: &Cata
         });
         let all_param_names: BTreeSet<String> = mac_info.params.keys().cloned().collect();
 
-        // Count how often each keyword appears so we never mutate duplicated keywords.
+        // Count how often each keyword appears so duplicated keywords are never mutated.
         let mut kw_counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut parsed_args = Vec::new();
         for &(as_, ae) in &args {
@@ -1222,9 +1863,15 @@ fn seed_catalog_calls(file: &str, text: &str, kinds: &[CharKind], catalog: &Cata
             // Mutate a non-required keyword name so only SAS027 fires.
             if !is_required && let Some(mutated_kw) = mutate_last_letter(&text[*ks..*ke], &all_param_names) {
                 let kw_line = line_of_offset(text, *ks);
-                if let Some(seed) =
-                    make_replacement_seed("catalog_keyword", file, "SAS027", text, kw_line, (*ks, *ke), &mutated_kw)
-                {
+                if let Some(seed) = make_replacement_seed(
+                    "catalog_keyword",
+                    file,
+                    "SAS027",
+                    text,
+                    SeedLocation { anchor_line: kw_line, mutated_line: kw_line, call_line: Some(call_line) },
+                    (*ks, *ke),
+                    &mutated_kw,
+                ) {
                     seeds.push(seed);
                 }
             }
@@ -1247,11 +1894,16 @@ fn seed_catalog_calls(file: &str, text: &str, kinds: &[CharKind], catalog: &Cata
                 mutated.push_str(&preserved_newlines);
                 mutated.push_str(&text[rm_end..]);
                 if mutated != text && mutated.lines().count() == text.lines().count() {
+                    let mutated_line = line_of_offset(text, *ks);
+                    let edit = EditShift::from_span(text, rm_start, rm_end, &preserved_newlines);
                     seeds.push(Seed {
                         class: "catalog_required",
                         file: file.to_string(),
-                        line: call_line,
+                        anchor_line: call_line,
+                        mutated_line,
+                        call_line: Some(call_line),
                         expected_rule: "SAS033",
+                        edit,
                         text: mutated,
                     });
                 }
@@ -1271,24 +1923,62 @@ fn generate_seeds(file: &str, text: &str, spec: &SpecInfo, catalog: &CatalogInfo
     seeds
 }
 
-fn copy_sas_tree(src: &Path, dst: &Path) {
-    let mut files = Vec::new();
-    collect_sas_files(src, src, &mut files);
-    for rel in files {
-        let from = src.join(&rel);
-        let to = dst.join(&rel);
-        if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent).unwrap();
+/// Copies the whole root directory tree while honoring `exclude` and skipping `.git` and `target`.
+fn copy_root_tree(src: &Path, dst: &Path, excludes: &[String]) {
+    copy_root_dir(src, src, dst, excludes);
+}
+
+fn copy_root_dir(dir: &Path, root: &Path, dst: &Path, excludes: &[String]) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let Ok(rel_path) = path.strip_prefix(root) else { continue };
+        let rel = normalize_rel(&rel_path.to_string_lossy());
+        let is_dir = path.is_dir();
+        if is_dir {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name == ".git" || name == "target" || is_excluded(&rel, true, excludes) {
+                continue;
+            }
+            fs::create_dir_all(dst.join(rel_path)).unwrap();
+            copy_root_dir(&path, root, dst, excludes);
+        } else if path.is_file() && !is_excluded(&rel, false, excludes) {
+            let to = dst.join(rel_path);
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::copy(&path, &to).unwrap();
         }
-        fs::copy(from, to).unwrap();
     }
 }
 
-fn new_findings(mutated: &[Finding], clean: &[Finding]) -> Vec<Finding> {
+/// Builds a sibling relative path next to `rel` for mutant `idx`.
+fn sibling_rel_path(rel: &str, idx: usize) -> String {
+    let path = Path::new(rel);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("mutant");
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("sas");
+    let name = format!("{stem}__se{idx}.{ext}");
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => normalize_rel(&parent.join(name).to_string_lossy()),
+        _ => name,
+    }
+}
+
+fn baseline_matches(mutated: &Finding, clean: &Finding, shift: &EditShift) -> bool {
+    mutated.rule == clean.rule
+        && mutated.message == clean.message
+        && mutated.line == clean.line
+        && mutated.column == shift.shift_col(clean.line, clean.column)
+        && mutated.end_line == clean.end_line
+        && mutated.end_column == shift.shift_col(clean.end_line, clean.end_column)
+}
+
+/// Returns findings present on the mutant that do not match any baseline finding after shifting positions for the edit.
+fn new_findings(mutated: &[Finding], clean: &[Finding], shift: &EditShift) -> Vec<Finding> {
     let mut remaining = clean.to_vec();
     mutated
         .iter()
-        .filter(|f| match remaining.iter().position(|c| c.rule == f.rule && c.line == f.line) {
+        .filter(|f| match remaining.iter().position(|c| baseline_matches(f, c, shift)) {
             Some(pos) => {
                 remaining.swap_remove(pos);
                 false
@@ -1297,6 +1987,16 @@ fn new_findings(mutated: &[Finding], clean: &[Finding]) -> Vec<Finding> {
         })
         .cloned()
         .collect()
+}
+
+/// Scores one seed against its mutant findings, crediting at most one finding on the anchor line or two lines below.
+fn score_seed(seed: &Seed, mutated: &[Finding], clean: &[Finding]) -> SeedScore {
+    let added = new_findings(mutated, clean, &seed.edit);
+    let matched_index = added
+        .iter()
+        .position(|f| f.rule == seed.expected_rule && (seed.anchor_line..=seed.anchor_line + 2).contains(&f.line));
+    let new_findings = added.into_iter().enumerate().map(|(idx, f)| (f, matched_index == Some(idx))).collect();
+    SeedScore { detected: matched_index.is_some(), new_findings }
 }
 
 fn median_ms(samples: &[f64]) -> f64 {
@@ -1331,6 +2031,7 @@ fn study_eval() {
 
     let root = PathBuf::from(&config.root);
     assert!(root.is_dir(), "study root does not exist: {}", root.display());
+    let excludes: Vec<String> = config.exclude.iter().map(|e| normalize_rel(e)).collect();
     let programs = discover_programs(&root, &config);
     assert!(!programs.is_empty(), "no programs found under {}", root.display());
 
@@ -1349,18 +2050,15 @@ fn study_eval() {
     for prog in &programs {
         let found = clean.get(prog).cloned().unwrap_or_default();
         for f in &found {
+            let is_error_or_warning = matches!(f.severity.as_str(), "error" | "warning");
             let is_known = known_set.contains(&(prog.clone(), f.line, f.rule.clone()));
-            let rec = json!({
-                "file": prog,
-                "line": f.line,
-                "column": f.column,
-                "rule": f.rule,
-                "severity": f.severity,
-                "message": f.message,
-                "known": is_known,
-            });
+            let mut rec = f.to_json();
+            if let Some(obj) = rec.as_object_mut() {
+                obj.insert("file".to_string(), Value::String(prog.clone()));
+                obj.insert("known".to_string(), Value::Bool(is_known));
+            }
             clean_records.push(rec.clone());
-            if !is_known {
+            if is_error_or_warning && !is_known {
                 total_false_findings += 1;
                 false_findings_by_program.entry(prog.clone()).or_default().push(rec);
             }
@@ -1393,31 +2091,28 @@ fn study_eval() {
         sources.insert(prog.clone(), text);
     }
 
-    // Plan and run mutants as siblings inside isolated worker copies of the `.sas` tree.
+    // Write every mutant as a sibling of its program in worker copies of the whole root folder.
     let work = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("study-eval-{}", std::process::id()));
     let _ = fs::remove_dir_all(&work);
     let defines_macro =
         |seed: &Seed| sources.get(&seed.file).is_some_and(|text| text.to_ascii_lowercase().contains("%macro"));
     let (alone, shared): (Vec<usize>, Vec<usize>) = (0..seeds.len()).partition(|&idx| defines_macro(&seeds[idx]));
-    let mut runs: Vec<Vec<(usize, String)>> = alone.iter().map(|&idx| vec![(idx, seeds[idx].file.clone())]).collect();
-    let sibling_name = |&idx: &usize| {
-        let stem = seeds[idx].file.trim_end_matches(".sas");
-        (idx, format!("{stem}__se{idx}.sas"))
-    };
-    runs.extend(shared.chunks(BATCH).map(|chunk| chunk.iter().map(sibling_name).collect()));
+    let sibling_entry = |&idx: &usize| (idx, sibling_rel_path(&seeds[idx].file, idx));
+    let mut runs: Vec<Vec<(usize, String)>> = alone.iter().map(|idx| vec![sibling_entry(idx)]).collect();
+    runs.extend(shared.chunks(BATCH).map(|chunk| chunk.iter().map(sibling_entry).collect()));
 
     let mut seed_results: Vec<Vec<Finding>> = vec![Vec::new(); seeds.len()];
     if !runs.is_empty() {
         let next = AtomicUsize::new(0);
         let workers = thread::available_parallelism().map_or(2, usize::from).min(runs.len());
         thread::scope(|scope| {
-            let (runs, next, bin, root, work, abs_settings_str, seeds, sources) =
-                (&runs, &next, &bin, &root, &work, &abs_settings_str, &seeds, &sources);
+            let (runs, next, bin, root, work, abs_settings_str, seeds, excludes) =
+                (&runs, &next, &bin, &root, &work, &abs_settings_str, &seeds, &excludes);
             let handles: Vec<_> = (0..workers)
                 .map(|worker| {
                     scope.spawn(move || {
                         let worker_root = work.join(format!("w{worker}"));
-                        copy_sas_tree(root, &worker_root);
+                        copy_root_tree(root, &worker_root, excludes);
                         let mut local = Vec::new();
                         while let Some(batch) = runs.get(next.fetch_add(1, Ordering::Relaxed)) {
                             let mut batch_files = Vec::with_capacity(batch.len());
@@ -1433,12 +2128,7 @@ fn study_eval() {
                             for (idx, rel) in batch {
                                 let found = found_map.get(rel).cloned().unwrap_or_default();
                                 local.push((*idx, found));
-                                match sources.get(rel) {
-                                    Some(orig) => fs::write(worker_root.join(rel), orig).unwrap(),
-                                    None => {
-                                        let _ = fs::remove_file(worker_root.join(rel));
-                                    }
-                                }
+                                let _ = fs::remove_file(worker_root.join(rel));
                             }
                         }
                         local
@@ -1461,28 +2151,28 @@ fn study_eval() {
     let mut seed_records = Vec::new();
     for (seed, found) in seeds.iter().zip(&seed_results) {
         let base = clean.get(&seed.file).map_or(&[][..], Vec::as_slice);
-        let added = new_findings(found, base);
-        let is_match = |f: &Finding| f.rule == seed.expected_rule && (seed.line..=seed.line + 2).contains(&f.line);
-        let matched = added.iter().filter(|f| is_match(f)).count();
-        let detected = matched > 0;
-        new_total += added.len();
-        matched_total += matched;
+        let score = score_seed(seed, found, base);
+        new_total += score.new_findings.len();
+        matched_total += usize::from(score.detected);
         let entry = per_class.entry(seed.class).or_default();
         entry.0 += 1;
-        entry.1 += usize::from(detected);
+        entry.1 += usize::from(score.detected);
         seed_records.push(json!({
             "class": seed.class,
             "file": seed.file,
-            "line": seed.line,
+            "anchor_line": seed.anchor_line,
+            "mutated_line": seed.mutated_line,
+            "call_line": seed.call_line,
             "expected_rule": seed.expected_rule,
-            "detected": detected,
-            "new_findings": added.iter().map(|f| json!({
-                "rule": f.rule,
-                "line": f.line,
-                "column": f.column,
-                "message": f.message,
-                "matched": is_match(f),
-            })).collect::<Vec<_>>(),
+            "detected": score.detected,
+            "findings": found.iter().map(Finding::to_json).collect::<Vec<_>>(),
+            "new_findings": score.new_findings.iter().map(|(f, matched)| {
+                let mut obj = f.to_json();
+                if let Some(map) = obj.as_object_mut() {
+                    map.insert("matched".to_string(), Value::Bool(*matched));
+                }
+                obj
+            }).collect::<Vec<_>>(),
         }));
     }
     let precision = if new_total == 0 { 1.0 } else { matched_total as f64 / new_total as f64 };
@@ -1502,11 +2192,14 @@ fn study_eval() {
     let timing_bin = if release_bin.is_file() { release_bin.clone() } else { bin.clone() };
     let using_release = release_bin.is_file();
 
+    let mut timing_failures = Vec::new();
     let mut check_times_ms = Vec::new();
     for prog in &programs {
         let start = Instant::now();
-        let _ = run_check_bin(&timing_bin, &root, &abs_settings_str, std::slice::from_ref(prog));
-        check_times_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        match run_check_bin(&timing_bin, &root, &abs_settings_str, std::slice::from_ref(prog)) {
+            Ok(_) => check_times_ms.push(start.elapsed().as_secs_f64() * 1000.0),
+            Err(error) => timing_failures.push(format!("timed check failed for {prog}: {error}")),
+        }
     }
 
     let mut workbook_bytes: BTreeMap<String, u64> = BTreeMap::new();
@@ -1522,14 +2215,24 @@ fn study_eval() {
     if !spec_info.datasets.is_empty() {
         let mut mcp = McpClient::start(&timing_bin, &root, &abs_settings_str);
         // Cold call warms the workbook cache.
-        let _ = mcp.call_tool("spec_lookup", json!({}));
-        for ds in spec_info.datasets.keys() {
-            let start = Instant::now();
-            let (res, bytes) = mcp.call_tool("spec_lookup", json!({ "dataset": ds }));
-            if res["isError"] == false {
-                lookup_times_ms.push(start.elapsed().as_secs_f64() * 1000.0);
-                lookup_bytes.insert(ds.clone(), bytes);
+        match mcp.call_tool("spec_lookup", json!({})) {
+            Ok((res, _)) if res["isError"] == false => {
+                for ds in spec_info.datasets.keys() {
+                    let start = Instant::now();
+                    match mcp.call_tool("spec_lookup", json!({ "dataset": ds })) {
+                        Ok((res, bytes)) if res["isError"] == false => {
+                            lookup_times_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+                            lookup_bytes.insert(ds.clone(), bytes);
+                        }
+                        Ok((res, _)) => timing_failures.push(format!("timed spec_lookup failed for {ds}: {res}")),
+                        Err(error) => {
+                            timing_failures.push(format!("timed spec_lookup transport failed for {ds}: {error}"))
+                        }
+                    }
+                }
             }
+            Ok((res, _)) => timing_failures.push(format!("warm-up spec_lookup failed: {res}")),
+            Err(error) => timing_failures.push(format!("warm-up spec_lookup transport failed: {error}")),
         }
     }
 
@@ -1565,6 +2268,7 @@ fn study_eval() {
             "workbook_bytes": workbook_bytes,
             "total_workbook_bytes": total_workbook_bytes,
             "spec_lookup_bytes": lookup_bytes,
+            "failures": timing_failures,
         }
     });
     fs::write(&report_path, serde_json::to_string_pretty(&report).unwrap()).unwrap();
@@ -1585,13 +2289,17 @@ fn study_eval() {
     if matched_total != new_total {
         failures.push(format!("seeded precision {precision:.4} ({matched_total}/{new_total}) is below 1.0"));
     }
+    failures.extend(timing_failures);
     assert!(failures.is_empty(), "{}\nreport written to {}", failures.join("\n"), report_path.display());
 }
 
 #[test]
 fn mutators_are_conservative_and_preserve_line_counts() {
     let mut spec = SpecInfo::default();
+    spec.datasets.insert("DM".to_string(), ["USUBJID", "ARMCD"].into_iter().map(String::from).collect());
     spec.datasets.insert("ADSL".to_string(), ["USUBJID", "ARMCD", "SAFFL"].into_iter().map(String::from).collect());
+    spec.dataset_librefs.insert("DM".to_string(), Some(["SDTM".to_string()].into_iter().collect()));
+    spec.dataset_librefs.insert("ADSL".to_string(), Some(["ADAM".to_string()].into_iter().collect()));
     let mut adsl_cl = BTreeMap::new();
     adsl_cl.insert("SAFFL".to_string(), ["Y", "N"].into_iter().map(String::from).collect());
     adsl_cl.insert("ARMCD".to_string(), ["TRT", "PBO"].into_iter().map(String::from).collect());
@@ -1608,7 +2316,12 @@ fn mutators_are_conservative_and_preserve_line_counts() {
     let program = "\
 data work.adsl;
   set adam.adsl(keep=USUBJID ARMCD where=(ARMCD = 'TRT'));
+  set adam.dm(keep=USUBJID);
+  set sdtm.dm(keep=USUBJID);
   if ARMCD in ('TRT', 'PBO') then SAFFL = 'Y';
+  if 'A' || ARMCD = 'TRT' then SAFFL = 'N';
+  if ARMCD = 'TRT' || 'B' then output;
+  if ARMCD in ('TRT' || 'B') then output;
   %mxTrimLen(
     dataIn=work.adsl,
     excludeVars=USUBJID,
@@ -1624,19 +2337,192 @@ run;
         assert_ne!(seed.text, program);
     }
 
+    // Per-dataset librefs allow adam.adsl (line 2) and sdtm.dm (line 4), and skip adam.dm (line 3).
     let spec_var_seeds: Vec<&Seed> = seeds.iter().filter(|s| s.class == "spec_variable").collect();
-    assert!(spec_var_seeds.len() >= 2, "expected KEEP= and WHERE= seeds: {spec_var_seeds:?}");
-    assert!(spec_var_seeds.iter().all(|s| s.expected_rule == "SAS040" && s.line == 2));
+    assert!(spec_var_seeds.iter().all(|s| s.expected_rule == "SAS040"));
+    assert!(spec_var_seeds.iter().any(|s| s.anchor_line == 2));
+    assert!(spec_var_seeds.iter().any(|s| s.anchor_line == 4));
+    assert!(spec_var_seeds.iter().all(|s| s.anchor_line != 3), "adam.dm must not be seeded: {spec_var_seeds:?}");
+
+    // Codelist seeds cover line 2, line 5 and only SAFFL='N' on line 6, skipping concatenations on lines 6, 7 and 8.
     let cl_seeds: Vec<&Seed> = seeds.iter().filter(|s| s.class == "codelist_value").collect();
-    assert!(cl_seeds.len() >= 3, "expected IN (...) and assignment codelist seeds: {cl_seeds:?}");
     assert!(cl_seeds.iter().all(|s| s.expected_rule == "SAS041"));
+    assert!(cl_seeds.iter().any(|s| s.anchor_line == 2));
+    assert_eq!(cl_seeds.iter().filter(|s| s.anchor_line == 5).count(), 3, "{cl_seeds:?}");
+    let line6_cl: Vec<&Seed> = cl_seeds.iter().copied().filter(|s| s.anchor_line == 6).collect();
+    assert_eq!(line6_cl.len(), 1, "concatenation on line 6 must be skipped, only SAFFL='N' seeded: {line6_cl:?}");
+    assert!(line6_cl[0].text.contains("'A' || ARMCD = 'TRT'"), "LHS concat must stay untouched: {}", line6_cl[0].text);
+    assert!(cl_seeds.iter().all(|s| s.anchor_line != 7 && s.anchor_line != 8), "RHS/IN concat skipped: {cl_seeds:?}");
+
     // Only `excludeVars` is mutated for `catalog_keyword`, never required `dataIn` or prefix param `codeOutPrefix`.
     let kw_seeds: Vec<&Seed> = seeds.iter().filter(|s| s.class == "catalog_keyword").collect();
     assert!(kw_seeds.iter().all(|s| !s.text.contains("codeOutPrefi") || s.text.contains("codeOutPrefix=")));
-    assert!(kw_seeds.iter().any(|s| s.line == 6 && s.expected_rule == "SAS027"));
-    // Only the first call without bare `&all_args` produces a `catalog_required` seed anchored on call line 4.
+    assert!(kw_seeds.iter().any(|s| s.anchor_line == 11 && s.mutated_line == 11 && s.call_line == Some(9)));
+
+    // Only the first call without bare `&all_args` produces a `catalog_required` seed recording both call and edit lines.
     let req_seeds: Vec<&Seed> = seeds.iter().filter(|s| s.class == "catalog_required").collect();
     assert_eq!(req_seeds.len(), 1, "{req_seeds:?}");
-    assert_eq!(req_seeds[0].line, 4);
+    assert_eq!(req_seeds[0].anchor_line, 9);
+    assert_eq!(req_seeds[0].call_line, Some(9));
+    assert_eq!(req_seeds[0].mutated_line, 10);
     assert_eq!(req_seeds[0].expected_rule, "SAS033");
+
+    // When `diagnostics.spec` is false, workbook rules produce zero seeds while catalogue seeds remain.
+    assert!(diagnostics_spec_enabled(&json!({})));
+    assert!(!diagnostics_spec_enabled(&json!({ "diagnostics": { "spec": false } })));
+    assert!(!diagnostics_spec_enabled(&json!({ "sasLanguageServer": { "diagnostics": { "spec": false } } })));
+    let mut disabled_spec = spec.clone();
+    disabled_spec.spec_enabled = false;
+    let disabled_seeds = generate_seeds("adam/qc_adsl.sas", program, &disabled_spec, &catalog);
+    assert!(disabled_seeds.iter().all(|s| s.class != "spec_variable" && s.class != "codelist_value"));
+    assert!(disabled_seeds.iter().any(|s| s.class == "catalog_keyword"));
+    assert!(disabled_seeds.iter().any(|s| s.class == "catalog_required"));
+}
+
+#[test]
+fn codelist_resolver_and_sql_dataset_detection_handle_aliases_and_multiple_codelists() {
+    // Multiple codelist names joined with `, ` must be resolved per spec section 1 and 6.1.
+    let codelists = json!({
+        "CL_TRT": [{ "code": "TRT ", "decode": "Treatment" }],
+        "CL_PBO": [{ "code": "PBO", "decode": "Placebo" }]
+    });
+    let resolved = resolve_variable_codelists("CL_TRT, CL_PBO", codelists.as_object().unwrap());
+    assert_eq!(resolved, ["TRT", "PBO"].into_iter().map(String::from).collect());
+
+    let mut spec = SpecInfo::default();
+    spec.datasets.insert("ADSL".to_string(), ["USUBJID", "ARMCD"].into_iter().map(String::from).collect());
+    spec.dataset_librefs.insert("ADSL".to_string(), Some(["ADAM".to_string()].into_iter().collect()));
+    let mut adsl_cl = BTreeMap::new();
+    adsl_cl.insert("ARMCD".to_string(), resolved);
+    spec.codelists.insert("ADSL".to_string(), adsl_cl);
+
+    // `a.adsl` in a SELECT list is an alias.column reference, not a spec dataset reference.
+    let sql_alias_only = "proc sql;\n  select a.adsl from work.other a where ARMCD = 'TRT';\nquit;\n";
+    let alias_seeds = generate_seeds("sql_alias.sas", sql_alias_only, &spec, &CatalogInfo::default());
+    assert!(alias_seeds.is_empty(), "alias.column must not be treated as a dataset: {alias_seeds:?}");
+
+    // `from adam.adsl a` is a spec reference, so `a.ARMCD = 'TRT'` is seeded.
+    let sql_spec_ref = "proc sql;\n  select a.USUBJID from adam.adsl a where a.ARMCD = 'TRT';\nquit;\n";
+    let ref_seeds = generate_seeds("sql_ref.sas", sql_spec_ref, &spec, &CatalogInfo::default());
+    assert_eq!(ref_seeds.len(), 1, "{ref_seeds:?}");
+    assert_eq!(ref_seeds[0].class, "codelist_value");
+    assert_eq!(ref_seeds[0].anchor_line, 2);
+}
+
+#[test]
+fn nameless_catalog_entry_rejects_whole_file_and_root_copy_honors_excludes() {
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("study-eval-self-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let src = base.join("study");
+    fs::create_dir_all(src.join("adam")).unwrap();
+    fs::create_dir_all(src.join("meta")).unwrap();
+    fs::create_dir_all(src.join("pool")).unwrap();
+
+    fs::write(
+        src.join("meta/bad.json"),
+        json!({
+            "schema": 1,
+            "macros": [
+                { "name": "mxBeforeBad", "parameters": [{ "name": "ds", "required": true }] },
+                { "description": "missing name" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        src.join("meta/good.json"),
+        json!({
+            "schema": 1,
+            "macros": [
+                { "name": "mxValid", "parameters": [{ "name": "ds", "required": true }] }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(src.join("adam/qc_adsl.sas"), "%macro helper; %mend;\n").unwrap();
+    fs::write(src.join("adam/common.inc"), "/* included file */\n").unwrap();
+    fs::write(src.join("meta/notes.txt"), "metadata\n").unwrap();
+    fs::write(src.join("pool/ignored.sas"), "data work.x; run;\n").unwrap();
+    fs::write(src.join("pool/ignored.dat"), "raw\n").unwrap();
+
+    let settings = json!({ "macroCatalogs": ["meta/bad.json", "meta/good.json"] });
+    let catalog = load_catalog_info(&src, &settings);
+    assert!(!catalog.macros.contains_key("MXBEFOREBAD"), "nameless entry must reject whole catalogue file");
+    assert!(catalog.macros.contains_key("MXVALID"), "valid catalogue file must still load");
+
+    let dst = base.join("copy");
+    copy_root_tree(&src, &dst, &["pool/".to_string()]);
+    assert!(dst.join("adam/qc_adsl.sas").is_file());
+    assert!(dst.join("adam/common.inc").is_file());
+    assert!(dst.join("meta/notes.txt").is_file());
+    assert!(!dst.join("pool/ignored.sas").exists());
+    assert!(!dst.join("pool/ignored.dat").exists());
+    assert_eq!(sibling_rel_path("adam/qc_adsl.sas", 2), "adam/qc_adsl__se2.sas");
+    assert_eq!(sibling_rel_path("QC_ADSL.SAS", 0), "QC_ADSL__se0.SAS");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn baseline_shift_and_single_credit_precision_scoring() {
+    let original = "%mxTrimLen(dataIn=work.a, bogus=1)\n";
+    let rm_start = "%mxTrimLen(".len();
+    let rm_end = "%mxTrimLen(dataIn=work.a,".len();
+    let shift = EditShift::from_span(original, rm_start, rm_end, "");
+
+    let make_finding = |rule: &str, line: usize, col: usize, end_col: usize, msg: &str| Finding {
+        rule: rule.to_string(),
+        severity: "warning".to_string(),
+        line,
+        column: col,
+        end_line: line,
+        end_column: end_col,
+        message: msg.to_string(),
+        hint: "fix".to_string(),
+    };
+
+    // Baseline SAS027 on `bogus` was at columns 27..32 and shifts to 13..18 after removing 14 bytes.
+    let baseline = vec![make_finding("SAS027", 1, 27, 32, "Unknown parameter bogus")];
+    let mutated = vec![
+        make_finding("SAS027", 1, 13, 18, "Unknown parameter bogus"),
+        make_finding("SAS027", 1, 13, 18, "Different message on same line"),
+        make_finding("SAS033", 1, 1, 11, "Missing required parameter dataIn"),
+        make_finding("SAS033", 2, 1, 11, "Extra SAS033 in window"),
+    ];
+
+    let seed = Seed {
+        class: "catalog_required",
+        file: "main.sas".to_string(),
+        anchor_line: 1,
+        mutated_line: 1,
+        call_line: Some(1),
+        expected_rule: "SAS033",
+        edit: shift,
+        text: "%mxTrimLen( bogus=1)\n".to_string(),
+    };
+
+    let score = score_seed(&seed, &mutated, &baseline);
+    assert!(score.detected);
+    // Shifted baseline SAS027 is subtracted while the different message and both SAS033 findings remain.
+    assert_eq!(score.new_findings.len(), 3, "{:?}", score.new_findings);
+    let credited = score.new_findings.iter().filter(|(_, matched)| *matched).count();
+    assert_eq!(credited, 1, "at most one finding may be credited per seed: {:?}", score.new_findings);
+
+    // Scoring uses `anchor_line` (call line), not `mutated_line`.
+    let multiline_seed = Seed {
+        class: "catalog_required",
+        file: "main.sas".to_string(),
+        anchor_line: 4,
+        mutated_line: 6,
+        call_line: Some(4),
+        expected_rule: "SAS033",
+        edit: EditShift { end_line: 6, end_col: 1, col_delta: 0 },
+        text: String::new(),
+    };
+    let on_call_line = vec![make_finding("SAS033", 4, 1, 11, "Missing required parameter dataIn")];
+    assert!(score_seed(&multiline_seed, &on_call_line, &[]).detected);
+    let past_call_window = vec![make_finding("SAS033", 7, 1, 11, "Missing required parameter dataIn")];
+    assert!(!score_seed(&multiline_seed, &past_call_window, &[]).detected);
 }
