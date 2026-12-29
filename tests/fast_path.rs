@@ -6,7 +6,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 
 use lsp_types::Url;
 use sas_language_server::diagnostics;
@@ -18,9 +18,11 @@ use sas_language_server::validate::{finding_json, reported};
 use sas_language_server::workspace::{Workspace, parallel, read_symbols, source_files};
 use serde_json::{Value, json};
 
+#[path = "support/mcp_child.rs"]
+mod mcp_child;
+
 struct Mcp {
     child: Child,
-    input: ChildStdin,
     output: BufReader<ChildStdout>,
 }
 
@@ -34,9 +36,8 @@ impl Mcp {
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let input = child.stdin.take().unwrap();
         let output = BufReader::new(child.stdout.take().unwrap());
-        Mcp { child, input, output }
+        Mcp { child, output }
     }
 
     /// Returns the findings of `validate_sas` on a file.
@@ -50,7 +51,7 @@ impl Mcp {
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": { "name": "validate_sas", "arguments": arguments },
         });
-        writeln!(self.input, "{request}").unwrap();
+        writeln!(self.child.stdin.as_mut().unwrap(), "{request}").unwrap();
         let mut line = String::new();
         self.output.read_line(&mut line).unwrap();
         let response: Value = serde_json::from_str(&line).unwrap();
@@ -62,8 +63,7 @@ impl Mcp {
 
 impl Drop for Mcp {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        mcp_child::finish(&mut self.child);
     }
 }
 

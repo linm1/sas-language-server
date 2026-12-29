@@ -28,6 +28,45 @@ const NOT_ALIAS: [&str; 17] = [
     "where",
 ];
 
+/// The column modifiers of a select item or column definition.
+const MODIFIERS: [&str; 5] = ["format", "informat", "label", "length", "transcode"];
+
+/// The tokens after which a name starts an expression, so it is not a modifier of what stands before it.
+const OPENERS: [&str; 31] = [
+    "(", ",", "=", "<", ">", "<=", ">=", "^=", "~=", "<>", "&", "|", "!", "^", "~", "and", "by", "case", "distinct",
+    "else", "eq", "having", "if", "not", "on", "or", "select", "then", "unique", "when", "where",
+];
+
+/// Returns the indices of the `=` tokens of a statement that compare nothing. These are the `=` of a column modifier and
+/// of an assignment of the SET clause of UPDATE or INSERT.
+fn assignments(tokens: &[&Token]) -> Vec<usize> {
+    let changes = is(tokens.first(), "update") || is(tokens.first(), "insert");
+    let mut found = Vec::new();
+    let mut depth = 0usize;
+    let mut in_set = false;
+    for (index, token) in tokens.iter().enumerate() {
+        match token.text.as_str() {
+            "(" => depth += 1,
+            ")" => depth = depth.saturating_sub(1),
+            "set" if depth == 0 => in_set = changes,
+            "where" if depth == 0 => in_set = false,
+            "=" if index >= 2 => {
+                let before = tokens[index - 2].text.as_str();
+                let modifier = MODIFIERS.contains(&tokens[index - 1].text.as_str()) && !OPENERS.contains(&before);
+                if modifier || in_set && depth == 0 && matches!(before, "set" | ",") {
+                    found.push(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The words that start a statement of PROC SQL that compares values. Other statements, such as `libname` and `ods`,
+/// give their options a value with `=`.
+const COMPARING: [&str; 8] = ["(", "alter", "create", "delete", "insert", "select", "update", "validate"];
+
 /// What the aliases of one query stand for.
 #[derive(Default)]
 struct Aliases {
@@ -119,7 +158,9 @@ impl Parser {
         if creates_table && let Some(table) = self.table_at(tokens, 2) {
             self.program.writes.push(table);
         }
-        self.comparisons(tokens);
+        if tokens.first().is_some_and(|first| COMPARING.contains(&first.text.as_str())) {
+            self.comparisons(tokens, &assignments(tokens));
+        }
         let mut blocks = Vec::new();
         query_blocks(tokens, None, &mut blocks);
         let first_read = self.program.reads.len();
@@ -252,7 +293,8 @@ impl Parser {
         for index in select + 1..end {
             let starts = matches!(tokens[index - 1].text.as_str(), "select" | "distinct" | "unique" | ",");
             let ends = tokens.get(index + 3).is_none_or(|token| {
-                matches!(token.text.as_str(), "," | "format" | "from" | "informat" | "into" | "label" | "length")
+                let word = token.text.as_str();
+                matches!(word, "," | "from" | "into") || MODIFIERS.contains(&word)
             });
             if starts
                 && ends

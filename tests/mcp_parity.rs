@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -183,10 +183,12 @@ trait Session {
     fn call(&mut self, tool: &str, arguments: Value) -> Outcome;
 }
 
+#[path = "support/mcp_child.rs"]
+mod mcp_child;
+
 /// A client of the executable in MCP mode, with newline-delimited JSON-RPC on its standard input and output.
 struct McpClient {
     child: Child,
-    stdin: Option<ChildStdin>,
     lines: Receiver<String>,
     stderr: Option<JoinHandle<String>>,
     next_id: i64,
@@ -223,8 +225,7 @@ impl McpClient {
             let _ = stderr_pipe.read_to_string(&mut text);
             text
         });
-        let stdin = child.stdin.take();
-        let mut client = McpClient { child, stdin, lines, stderr: Some(stderr), next_id: 0, encoding };
+        let mut client = McpClient { child, lines, stderr: Some(stderr), next_id: 0, encoding };
         let initialize = client.request(
             "initialize",
             json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "mcp_parity", "version": "1" } }),
@@ -236,16 +237,14 @@ impl McpClient {
 
     /// Stops the executable and returns what it wrote to standard error.
     fn stop(&mut self) -> String {
-        self.stdin.take();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        mcp_child::finish(&mut self.child);
         self.stderr.take().map(|handle| handle.join().unwrap_or_default()).unwrap_or_default()
     }
 
     /// Closes standard input and expects exit code 0 within 10 seconds, as section 8.1 describes. Every line that the
     /// server wrote after the last response must parse as a JSON-RPC response.
     fn finish(mut self) {
-        self.stdin.take();
+        drop(self.child.stdin.take());
         let started = std::time::Instant::now();
         let status = loop {
             if let Some(status) = self.child.try_wait().unwrap() {
@@ -268,8 +267,8 @@ impl McpClient {
 
     fn write(&mut self, message: &Value) {
         let line = format!("{message}\n");
-        let written = self.stdin.as_mut().expect("standard input is open").write_all(line.as_bytes());
-        if let Err(error) = written.and_then(|()| self.stdin.as_mut().unwrap().flush()) {
+        let stdin = self.child.stdin.as_mut().expect("standard input is open");
+        if let Err(error) = stdin.write_all(line.as_bytes()).and_then(|()| stdin.flush()) {
             let stderr = self.stop();
             panic!("writing to the MCP server failed with {error}. Its standard error was:\n{stderr}");
         }
@@ -349,9 +348,7 @@ impl Session for McpClient {
 
 impl Drop for McpClient {
     fn drop(&mut self) {
-        self.stdin.take();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        mcp_child::finish(&mut self.child);
     }
 }
 

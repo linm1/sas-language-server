@@ -185,6 +185,10 @@ impl<'a> Check<'a> {
             |step: &&DataStep| step.outputs.iter().any(|output| output.table.member.eq_ignore_ascii_case(target));
         let steps: Vec<&DataStep> = program.steps.iter().filter(named).collect();
         if steps.is_empty() {
+            // A data set of that name that `out=` or CREATE TABLE writes is the dataset, so no DATA step stands for it.
+            if program.writes.iter().any(|table| table.member.eq_ignore_ascii_case(target)) {
+                return Vec::new();
+            }
             // The program writes the dataset under another name. Its last DATA step that writes a data set, also
             // one whose name only macro code gives, stands for the dataset.
             let Some(step) = program.steps.iter().rev().find(|step| step.writes) else { return Vec::new() };
@@ -424,6 +428,28 @@ mod tests {
 
     fn messages(specs: &Specs, text: &str) -> Vec<String> {
         findings(specs, &document(text), None).into_iter().map(|finding| finding.message).collect()
+    }
+
+    #[test]
+    fn no_data_step_stands_for_a_dataset_that_out_or_create_table_writes() {
+        let specs = specs(&[["ADXX", "STUDYID", "", "", "", ""]], &[]);
+        for text in [
+            "data scratch; flag='A'; keep flag; run; proc sql; create table adxx as select flag from scratch; quit;",
+            "data scratch; keep flag; run; proc sort data=scratch out=adxx; by flag; run;",
+            "data scratch; keep flag; run; proc sort data=scratch out=lib.ADXX; by flag; run;",
+        ] {
+            assert_eq!(rules(&specs, text, Some("adxx")), [""; 0], "{text}");
+        }
+        let renamed = "data scratch; keep flag; run; proc sort data=scratch out=other; by flag; run;";
+        assert_eq!(rules(&specs, renamed, Some("adxx")), ["SAS042", "SAS043"]);
+    }
+
+    #[test]
+    fn an_out_inside_data_set_options_makes_no_target() {
+        let specs = specs(&[["ADXX", "XFLAG", "", "DT", "", ""]], &[]);
+        let text = "proc sort data=clin.dm(rename=(out=adxx)) out=work.sorted; run;\n\
+                    data a; set work.sorted; xflag = 'BAD'; run;";
+        assert_eq!(rules(&specs, text, None), [""; 0]);
     }
 
     #[test]

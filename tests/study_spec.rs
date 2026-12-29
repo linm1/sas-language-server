@@ -3,7 +3,7 @@
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 
 use serde_json::{Value, json};
 
@@ -80,9 +80,8 @@ impl Workspace {
             .stderr(stderr)
             .spawn()
             .unwrap();
-        let input = child.stdin.take().unwrap();
         let output = BufReader::new(child.stdout.take().unwrap());
-        Mcp { child, input, output }
+        Mcp { child, output }
     }
 }
 
@@ -92,16 +91,18 @@ impl Drop for Workspace {
     }
 }
 
+#[path = "support/mcp_child.rs"]
+mod mcp_child;
+
 struct Mcp {
     child: Child,
-    input: ChildStdin,
     output: BufReader<ChildStdout>,
 }
 
 impl Mcp {
     fn request(&mut self, method: &str, params: Value) -> Value {
         let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
-        writeln!(self.input, "{request}").unwrap();
+        writeln!(self.child.stdin.as_mut().unwrap(), "{request}").unwrap();
         let mut line = String::new();
         self.output.read_line(&mut line).unwrap();
         let response: Value = serde_json::from_str(&line).expect("MCP JSON-RPC response");
@@ -129,8 +130,7 @@ impl Mcp {
 
 impl Drop for Mcp {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        mcp_child::finish(&mut self.child);
     }
 }
 

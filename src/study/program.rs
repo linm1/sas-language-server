@@ -6,6 +6,7 @@
 //! that holds macro code is left out, except for a data set name whose `%LET` value is known.
 
 mod attributes;
+mod comparisons;
 mod macro_code;
 mod sql;
 
@@ -13,6 +14,7 @@ use std::collections::HashMap;
 
 use crate::diagnostics::semantic::lex::{self, Token};
 use attributes::{attrib_statement, format_statement, label_statement, length_statement};
+use comparisons::literal;
 use macro_code::{attached, generates, holds_macro_code, is_call, sas_code};
 pub(super) use macro_code::{is_macro_code, starts_with_trigger};
 
@@ -158,41 +160,6 @@ const WHERE_WORDS: [&str; 18] = [
     "null", "or", "same",
 ];
 
-/// The tokens before which a compared operand can start.
-const BEFORE: [&str; 19] = [
-    "(", ",", "&", "|", "!", "also", "and", "distinct", "else", "having", "if", "not", "on", "or", "select", "then",
-    "unique", "until", "when",
-];
-
-/// The tokens after which a compared operand has ended.
-const AFTER: [&str; 25] = [
-    ")",
-    ",",
-    "&",
-    "|",
-    "!",
-    "and",
-    "as",
-    "cross",
-    "else",
-    "end",
-    "except",
-    "from",
-    "full",
-    "group",
-    "having",
-    "inner",
-    "intersect",
-    "into",
-    "left",
-    "natural",
-    "or",
-    "order",
-    "outer",
-    "right",
-    "then",
-];
-
 pub fn identifier(text: &str) -> bool {
     text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -228,14 +195,6 @@ fn hidden_renames(tokens: &[&Token]) -> usize {
             && (!is(tokens.get(value), "(") || hides_names(&tokens[value..after_group(tokens, value)]))
     };
     tokens.iter().enumerate().filter(hidden).count()
-}
-
-/// Returns the value of a quoted constant without a suffix, or none when it holds macro code.
-fn literal(token: &Token) -> Option<String> {
-    let quote = token.text.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
-    let inner = token.text.strip_prefix(quote)?.strip_suffix(quote)?;
-    let value = inner.replace(&format!("{quote}{quote}"), &quote.to_string());
-    (!is_macro_code(&token.text)).then_some(value)
 }
 
 /// Returns the index of the parenthesis that closes the one at `open`, or the number of tokens.
@@ -403,97 +362,6 @@ impl Parser {
         found
     }
 
-    /// Records the constants of a condition or an expression of a SAS statement, unless it holds macro code.
-    fn condition(&mut self, tokens: &[&Token]) {
-        if !holds_macro_code(tokens) {
-            self.comparisons(tokens);
-        }
-    }
-
-    /// Records the constants that an expression compares with a variable. A comparison that selects records to remove
-    /// is left out. These are `^=`, `~=`, `¬=`, `NE`, `NOT IN` and every comparison inside a negated group.
-    fn comparisons(&mut self, tokens: &[&Token]) {
-        let before = |index: Option<usize>| {
-            index.is_none_or(|index| BEFORE.contains(&tokens[index].text.as_str()) || tokens[index].text == "where")
-        };
-        let after = |index: usize| {
-            tokens.get(index).is_none_or(|token| {
-                AFTER.contains(&token.text.as_str()) || matches!(token.text.as_str(), "union" | "where" | "join")
-            })
-        };
-        let negates = |index: Option<usize>| {
-            index.is_some_and(|index| matches!(tokens[index].text.as_str(), "not" | "^" | "~" | "¬"))
-        };
-        let mut found: Vec<(&Token, &Token)> = Vec::new();
-        // The index at which the last negated group so far ends.
-        let mut negated_end = 0;
-        for (index, token) in tokens.iter().enumerate() {
-            let previous = index.checked_sub(1);
-            if token.text == "(" && negates(previous) {
-                negated_end = negated_end.max(closing(tokens, index));
-            }
-            if index < negated_end {
-                continue;
-            }
-            match token.text.as_str() {
-                // The `=` of `¬=`.
-                "=" if previous.is_some_and(|previous| tokens[previous].text == "¬") => continue,
-                "=" | "eq" => {}
-                "in" if !negates(previous) => {
-                    let Some(variable) = previous else { continue };
-                    if !is(tokens.get(index + 1), "(") {
-                        continue;
-                    }
-                    let close = closing(tokens, index + 1);
-                    if !before(variable.checked_sub(1)) || !after(close + 1) {
-                        continue;
-                    }
-                    let items = &tokens[index + 2..close];
-                    let plain = items.iter().all(|item| {
-                        quoted(item) || item.text == "," || item.text.starts_with(|c: char| c.is_ascii_digit())
-                    });
-                    if plain {
-                        found.extend(items.iter().filter(|item| quoted(item)).map(|item| (tokens[variable], *item)));
-                    }
-                    continue;
-                }
-                _ => continue,
-            }
-            let (Some(left), Some(right)) = (previous, tokens.get(index + 1)) else { continue };
-            if !before(left.checked_sub(1)) || !after(index + 2) {
-                continue;
-            }
-            let left = tokens[left];
-            if quoted(right) {
-                found.push((left, right));
-            } else if quoted(left) {
-                found.push((right, left));
-            }
-        }
-        for (variable, constant) in found {
-            self.constant(variable, constant);
-        }
-    }
-
-    /// Records a constant of a variable that is written as `V` or `alias.V`.
-    fn constant(&mut self, variable: &Token, constant: &Token) {
-        let variable = match variable.text.split_once('.') {
-            Some((alias, name)) if identifier(alias) && alias != "first" && alias != "last" => name,
-            Some(_) => return,
-            None => &variable.text,
-        };
-        let Some(value) = literal(constant) else { return };
-        let value = value.trim_end();
-        if identifier(variable) && !value.is_empty() {
-            self.program.constants.push(Constant {
-                variable: variable.to_string(),
-                value: value.to_string(),
-                start: constant.start,
-                end: constant.end,
-            });
-        }
-    }
-
     fn data_statement(&mut self, tokens: &[&Token]) {
         let outputs = self.data_sets(tokens, 1);
         let outputs: Vec<Output> = outputs.into_iter().map(|(table, options)| Output { table, options }).collect();
@@ -566,9 +434,18 @@ impl Parser {
                 self.condition(&tokens[1..action]);
                 self.step_statement(&tokens[action..]);
             }
-            "do" if is(tokens.get(1), "while") || is(tokens.get(1), "until") => self.condition(&tokens[2..]),
+            "do" => self.loop_conditions(tokens),
             "where" | "select" => self.condition(&tokens[1..]),
             _ => {}
+        }
+    }
+
+    /// Reads the conditions of `while (...)` and `until (...)`, wherever they stand in a DO statement.
+    fn loop_conditions(&mut self, tokens: &[&Token]) {
+        for (index, token) in tokens.iter().enumerate() {
+            if matches!(token.text.as_str(), "while" | "until") && is(tokens.get(index + 1), "(") {
+                self.condition(&tokens[index + 1..after_group(tokens, index + 1)]);
+            }
         }
     }
 
@@ -587,7 +464,17 @@ impl Parser {
             self.condition(&tokens[1..]);
             return;
         }
+        // The words inside parentheses belong to data set options and name no data set of the procedure.
+        let mut depth = 0usize;
         for (index, token) in tokens.iter().enumerate() {
+            match token.text.as_str() {
+                "(" => depth += 1,
+                ")" => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if depth > 0 {
+                continue;
+            }
             let read = READ_OPTIONS.contains(&token.text.as_str());
             if !(read || WRITE_OPTIONS.contains(&token.text.as_str())) || !is(tokens.get(index + 1), "=") {
                 continue;
@@ -725,6 +612,17 @@ mod tests {
         assert_eq!(members(&program), ["a", "e", "f"]);
         assert_eq!(program.writes[0].member, "b");
         assert_eq!(program.constants[0].value, "d");
+    }
+
+    #[test]
+    fn reads_procedure_options_only_outside_parentheses() {
+        for (text, expected) in [
+            ("proc sort data=clin.dm(rename=(out=adxx)) out=work.sorted; run;", &["sorted"][..]),
+            ("proc print data=work.src(where=(out=adxx)); run;", &[]),
+        ] {
+            let written: Vec<String> = read(text).writes.into_iter().map(|table| table.member).collect();
+            assert_eq!(written, expected, "{text}");
+        }
     }
 
     #[test]

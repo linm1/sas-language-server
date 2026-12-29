@@ -185,17 +185,7 @@ quit;",
 
 #[test]
 fn sql_select_item_comparisons_check_codelists() {
-    let ws = Workspace::new("recheck-sql-select-comparisons");
-    let mut book = Workbook::new();
-    let variables = book.add_worksheet().set_name("Variable Metadata").unwrap();
-    variables.write_row(0, 0, ["Dataset Name", "Variable Name"]).unwrap();
-    variables.write_row(1, 0, ["DM", "ID"]).unwrap();
-    variables.write_row(2, 0, ["DM", "FLAG"]).unwrap();
-    let codes = book.add_worksheet().set_name("Codelist").unwrap();
-    codes.write_row(0, 0, ["Codelist Name", "Code"]).unwrap();
-    codes.write_row(1, 0, ["DM.FLAG", "A"]).unwrap();
-    book.save(ws.root.join("study.xlsx")).unwrap();
-
+    let ws = flag_workbook("recheck-sql-select-comparisons");
     let code = "proc sql; select a.flag='BAD' as invalid from clin.dm a; quit;
 proc sql; select distinct a.flag='BAD' as x from clin.dm a; quit;
 proc sql; select unique a.flag='BAD' as x from clin.dm a; quit;
@@ -210,6 +200,104 @@ proc sql; select a.id, a.flag='BAD' as y from clin.dm a; quit;";
             ("SAS041", 4, 31, &["FLAG"]),
         ],
     );
+}
+
+fn flag_workbook(name: &str) -> Workspace {
+    let ws = Workspace::new(name);
+    let mut book = Workbook::new();
+    let variables = book.add_worksheet().set_name("Variable Metadata").unwrap();
+    variables.write_row(0, 0, ["Dataset Name", "Variable Name"]).unwrap();
+    variables.write_row(1, 0, ["DM", "ID"]).unwrap();
+    variables.write_row(2, 0, ["DM", "FLAG"]).unwrap();
+    let codes = book.add_worksheet().set_name("Codelist").unwrap();
+    codes.write_row(0, 0, ["Codelist Name", "Code"]).unwrap();
+    codes.write_row(1, 0, ["DM.FLAG", "A"]).unwrap();
+    book.save(ws.root.join("study.xlsx")).unwrap();
+    ws
+}
+
+#[test]
+fn sql_column_modifiers_preserve_comparison_checks() {
+    let ws = flag_workbook("recheck-sql-column-modifiers");
+    let code = "proc sql;
+/* 🧪 */ select a.flag='BAD' label='x' from clin.dm a;
+select a.flag='BAD' format=8. from clin.dm a;
+select a.flag='BAD' informat=8. from clin.dm a;
+select a.flag='BAD' length=4 from clin.dm a;
+quit;";
+    let result = ws.mcp(study_settings()).ok("validate_sas", json!({"code": code}));
+    assert_findings(
+        &result,
+        &[
+            ("SAS041", 2, 24, &["FLAG"]),
+            ("SAS041", 3, 15, &["FLAG"]),
+            ("SAS041", 4, 15, &["FLAG"]),
+            ("SAS041", 5, 15, &["FLAG"]),
+        ],
+    );
+}
+
+#[test]
+fn sql_transcode_preserves_creation_assignment_check() {
+    validate(
+        "recheck-sql-transcode",
+        "proc sql;
+create table adxx as select 'BAD' as flag transcode=no from clin.dm;
+quit;",
+        &[("SAS041", 2, 29, &["FLAG"])],
+    );
+}
+
+#[test]
+fn sql_order_and_group_by_check_comparisons() {
+    let ws = flag_workbook("recheck-sql-order-group");
+    let code = "proc sql;
+select a.id from clin.dm a order by a.flag='BAD';
+select a.id from clin.dm a group by a.flag='BAD';
+quit;";
+    let result = ws.mcp(study_settings()).ok("validate_sas", json!({"code": code}));
+    assert_findings(&result, &[("SAS041", 2, 44, &["FLAG"]), ("SAS041", 3, 44, &["FLAG"])]);
+}
+
+#[test]
+fn iterative_do_checks_while_and_until_comparisons() {
+    let ws = flag_workbook("recheck-iterative-do");
+    let code = "data scratch;
+set clin.dm;
+do i=1 to 2 while (flag='BAD');
+end;
+do i=1 to 2 until (flag='BAD');
+end;
+run;";
+    let result = ws.mcp(study_settings()).ok("validate_sas", json!({"code": code}));
+    assert_findings(&result, &[("SAS041", 3, 25, &["FLAG"]), ("SAS041", 5, 25, &["FLAG"])]);
+}
+
+#[test]
+fn explicit_dataset_created_by_sql_does_not_check_scratch_keep() {
+    let ws = Workspace::with_workbook("recheck-dataset-create-table");
+    let code = "data scratch; flag='A'; keep flag; run;
+proc sql; create table adxx as select flag from scratch; quit;";
+    let result = ws.mcp(study_settings()).ok("validate_sas", json!({"code": code, "dataset": "ADXX"}));
+    assert_findings(&result, &[]);
+}
+
+#[test]
+fn explicit_dataset_written_by_proc_sort_does_not_check_scratch_keep() {
+    let ws = Workspace::with_workbook("recheck-dataset-proc-sort");
+    let code = "data scratch; keep flag; run;
+proc sort data=scratch out=adxx; by flag; run;";
+    let result = ws.mcp(study_settings()).ok("validate_sas", json!({"code": code, "dataset": "ADXX"}));
+    assert_findings(&result, &[]);
+}
+
+#[test]
+fn sql_where_with_macro_source_skips_its_subquery() {
+    let ws = flag_workbook("recheck-sql-where-macro-subquery");
+    let code = "%let ds=clin.dm;
+proc sql; select a.id from clin.dm a where a.id in (select b.bogus from &ds b); quit;";
+    let result = ws.mcp(study_settings()).ok("validate_sas", json!({"code": code}));
+    assert_findings(&result, &[]);
 }
 
 #[test]

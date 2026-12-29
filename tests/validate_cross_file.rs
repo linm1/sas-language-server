@@ -6,7 +6,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -35,9 +35,11 @@ fn tree(name: &str, files: &[(&str, &str)]) -> PathBuf {
     root
 }
 
+#[path = "support/mcp_child.rs"]
+mod mcp_child;
+
 struct Mcp {
     child: Child,
-    input: ChildStdin,
     output: BufReader<ChildStdout>,
 }
 
@@ -54,9 +56,8 @@ impl Mcp {
             command.env("SAS_LANGUAGE_SERVER_SETTINGS", settings);
         }
         let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-        let input = child.stdin.take().unwrap();
         let output = BufReader::new(child.stdout.take().unwrap());
-        Mcp { child, input, output }
+        Mcp { child, output }
     }
 
     fn ok(&mut self, tool: &str, arguments: Value) -> Value {
@@ -64,7 +65,7 @@ impl Mcp {
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": { "name": tool, "arguments": arguments },
         });
-        writeln!(self.input, "{request}").unwrap();
+        writeln!(self.child.stdin.as_mut().unwrap(), "{request}").unwrap();
         let mut line = String::new();
         self.output.read_line(&mut line).unwrap();
         let result = serde_json::from_str::<Value>(&line).unwrap()["result"].clone();
@@ -75,8 +76,7 @@ impl Mcp {
 
 impl Drop for Mcp {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        mcp_child::finish(&mut self.child);
     }
 }
 

@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -403,9 +403,11 @@ fn check_batched(bin: &Path, root: &Path, settings: &str, files: &[String]) -> B
     all
 }
 
+#[path = "support/mcp_child.rs"]
+mod mcp_child;
+
 struct McpClient {
     child: Child,
-    stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_id: i64,
 }
@@ -422,9 +424,8 @@ impl McpClient {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
-        McpClient { child, stdin, stdout, next_id: 0 }
+        McpClient { child, stdout, next_id: 0 }
     }
 
     fn call_tool(&mut self, name: &str, arguments: Value) -> Result<(Value, usize), String> {
@@ -436,8 +437,9 @@ impl McpClient {
             "method": "tools/call",
             "params": { "name": name, "arguments": arguments }
         });
-        writeln!(self.stdin, "{req}").map_err(|error| error.to_string())?;
-        self.stdin.flush().map_err(|error| error.to_string())?;
+        let stdin = self.child.stdin.as_mut().unwrap();
+        writeln!(stdin, "{req}").map_err(|error| error.to_string())?;
+        stdin.flush().map_err(|error| error.to_string())?;
         let mut line = String::new();
         let read_bytes = self.stdout.read_line(&mut line).map_err(|error| error.to_string())?;
         if read_bytes == 0 {
@@ -455,8 +457,7 @@ impl McpClient {
 
 impl Drop for McpClient {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        mcp_child::finish(&mut self.child);
     }
 }
 
@@ -1013,6 +1014,40 @@ fn read_dataset_name(
     }
 }
 
+/// Yields statement bounds and whether the statement can name datasets in procedure options.
+fn reference_statements<'a>(text: &'a str, kinds: &'a [CharKind]) -> impl Iterator<Item = (usize, usize, bool)> + 'a {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    let mut proc_options = None;
+    bytes
+        .iter()
+        .zip(kinds)
+        .enumerate()
+        .filter_map(|(i, (&byte, &kind))| (byte == b';' && kind == CharKind::Code).then_some(i))
+        .chain(std::iter::once(bytes.len()))
+        .filter_map(move |end| {
+            let first = skip_ws_and_comments(bytes, kinds, start);
+            start = end + 1;
+            let (first, word_end) = read_ident(text, kinds, first)?;
+            let word = &text[first..word_end];
+            let after = skip_ws_and_comments(bytes, kinds, word_end);
+            if word.eq_ignore_ascii_case("PROC") {
+                proc_options = read_ident(text, kinds, after).map(|(s, e)| {
+                    let name = &text[s..e];
+                    !name.eq_ignore_ascii_case("DATASETS") && !name.eq_ignore_ascii_case("COPY")
+                });
+                return Some((first, end, true));
+            }
+            if (word.eq_ignore_ascii_case("DATA") && (after >= end || bytes[after] != b'='))
+                || word.eq_ignore_ascii_case("QUIT")
+                || (word.eq_ignore_ascii_case("RUN") && proc_options == Some(true))
+            {
+                proc_options = None;
+            }
+            (proc_options != Some(false)).then_some((first, end, proc_options == Some(true)))
+        })
+}
+
 /// Generates `spec_variable` seeds that expect SAS040.
 fn seed_spec_variables(file: &str, text: &str, kinds: &[CharKind], spec: &SpecInfo) -> Vec<Seed> {
     if !spec.spec_enabled || spec.datasets.is_empty() {
@@ -1020,8 +1055,23 @@ fn seed_spec_variables(file: &str, text: &str, kinds: &[CharKind], spec: &SpecIn
     }
     let bytes = text.as_bytes();
     let mut seeds = Vec::new();
+    let mut statements = reference_statements(text, kinds);
+    let mut stmt_end = 0;
+    let mut proc_options = false;
+    let mut depth = 0usize;
     let mut i = 0;
     while i < bytes.len() {
+        if i >= stmt_end {
+            let Some((start, end, options)) = statements.next() else { break };
+            (i, stmt_end, proc_options, depth) = (start, end, options, 0);
+        }
+        if kinds[i] == CharKind::Code {
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
         if kinds[i] != CharKind::Code || !is_ident_start(bytes[i]) {
             i += 1;
             continue;
@@ -1035,7 +1085,11 @@ fn seed_spec_variables(file: &str, text: &str, kinds: &[CharKind], spec: &SpecIn
         let after_word = skip_ws_and_comments(bytes, kinds, wend);
         let is_read_context = !prev_is_dot
             && (matches!(word.as_str(), "SET" | "MERGE" | "UPDATE" | "MODIFY" | "FROM" | "JOIN")
-                || (word == "DATA" && after_word < bytes.len() && bytes[after_word] == b'='));
+                || (proc_options
+                    && depth == 0
+                    && word == "DATA"
+                    && after_word < stmt_end
+                    && bytes[after_word] == b'='));
         if !is_read_context {
             i = wend;
             continue;
@@ -1071,7 +1125,7 @@ fn seed_spec_variables(file: &str, text: &str, kinds: &[CharKind], spec: &SpecIn
             i = dend;
             continue;
         }
-        let Some(opt_close) = find_matching_paren(bytes, kinds, opt_open) else {
+        let Some(opt_close) = find_matching_paren(&bytes[..stmt_end], kinds, opt_open) else {
             i = dend;
             continue;
         };
@@ -1219,13 +1273,7 @@ fn program_codelists<'a>(text: &str, kinds: &[CharKind], spec: &'a SpecInfo) -> 
     let lets = collect_single_lets(text, kinds);
     let mut referenced = BTreeSet::new();
 
-    let mut stmt_start = 0;
-    while stmt_start < bytes.len() {
-        let mut stmt_end = stmt_start;
-        while stmt_end < bytes.len() && !(kinds[stmt_end] == CharKind::Code && bytes[stmt_end] == b';') {
-            stmt_end += 1;
-        }
-        let first = skip_ws_and_comments(bytes, kinds, stmt_start);
+    for (first, stmt_end, proc_options) in reference_statements(text, kinds) {
         if let Some((fs, fe)) = read_ident(text, kinds, first) {
             let first_word = text[fs..fe].to_ascii_uppercase();
             let after_first = skip_ws_and_comments(bytes, kinds, fe);
@@ -1296,9 +1344,16 @@ fn program_codelists<'a>(text: &str, kinds: &[CharKind], spec: &'a SpecInfo) -> 
                 }
             } else {
                 // Scan PROC statements and SQL queries for CREATE TABLE, FROM, JOIN, DATA=, BASE=, COMPARE= and OUT=.
-                let is_proc_stmt = first_word == "PROC";
+                let mut depth = 0usize;
                 let mut i = first;
                 while i < stmt_end {
+                    if kinds[i] == CharKind::Code {
+                        match bytes[i] {
+                            b'(' => depth += 1,
+                            b')' => depth = depth.saturating_sub(1),
+                            _ => {}
+                        }
+                    }
                     if kinds[i] != CharKind::Code || !is_ident_start(bytes[i]) {
                         i += 1;
                         continue;
@@ -1307,7 +1362,7 @@ fn program_codelists<'a>(text: &str, kinds: &[CharKind], spec: &'a SpecInfo) -> 
                         i += 1;
                         continue;
                     };
-                    let prev_is_dot = ws > stmt_start && bytes[ws - 1] == b'.';
+                    let prev_is_dot = ws > first && bytes[ws - 1] == b'.';
                     if prev_is_dot {
                         i = we;
                         continue;
@@ -1339,7 +1394,9 @@ fn program_codelists<'a>(text: &str, kinds: &[CharKind], spec: &'a SpecInfo) -> 
                             i = end;
                             continue;
                         }
-                    } else if (word == "DATA" || (is_proc_stmt && matches!(word.as_str(), "BASE" | "COMPARE")))
+                    } else if proc_options
+                        && depth == 0
+                        && matches!(word.as_str(), "DATA" | "BASE" | "COMPARE")
                         && after < stmt_end
                         && kinds[after] == CharKind::Code
                         && bytes[after] == b'='
@@ -1355,7 +1412,9 @@ fn program_codelists<'a>(text: &str, kinds: &[CharKind], spec: &'a SpecInfo) -> 
                             i = end;
                             continue;
                         }
-                    } else if word == "OUT"
+                    } else if proc_options
+                        && depth == 0
+                        && word == "OUT"
                         && after < stmt_end
                         && kinds[after] == CharKind::Code
                         && bytes[after] == b'='
@@ -1373,7 +1432,6 @@ fn program_codelists<'a>(text: &str, kinds: &[CharKind], spec: &'a SpecInfo) -> 
                 }
             }
         }
-        stmt_start = stmt_end + 1;
     }
 
     let mut union: BTreeMap<String, CodelistValues<'_>> = BTreeMap::new();
@@ -2494,6 +2552,37 @@ run;
     assert!(disabled_seeds.iter().all(|s| s.class != "spec_variable" && s.class != "codelist_value"));
     assert!(disabled_seeds.iter().any(|s| s.class == "catalog_keyword"));
     assert!(disabled_seeds.iter().any(|s| s.class == "catalog_required"));
+}
+
+#[test]
+fn mutators_only_seed_dataset_references_from_supported_proc_options() {
+    let mut spec = SpecInfo::default();
+    spec.datasets.insert("DM".into(), ["STUDYID", "FLAG"].into_iter().map(String::from).collect());
+    spec.dataset_librefs.insert("DM".into(), Some(["CLIN".into()].into_iter().collect()));
+    spec.codelists.insert("DM".into(), BTreeMap::from([("FLAG".into(), BTreeSet::from(["A".into()]))]));
+    let catalog = CatalogInfo::default();
+
+    for program in [
+        "proc datasets library=work; append base=work.scratch data=clin.dm(keep=studyid flag); run; quit;",
+        "proc datasets library=work; append base=work.scratch data=clin.dm; run; quit;
+data scratch; flag='A'; run;",
+        "proc copy in=work out=work; select scratch / data=clin.dm(keep=flag); run; quit;
+data scratch; flag='A'; run;",
+        "proc sort data=work.scratch(where=(data=clin.dm(keep=flag))); by flag; run;",
+        "proc sort data=work.scratch(rename=(out=dm)); by flag; run;
+data scratch; flag='A'; run;",
+        "proc sort data=work.scratch(where=(out=dm)); by flag; run;
+data scratch; flag='A'; run;",
+    ] {
+        let seeds = generate_seeds("scratch.sas", program, &spec, &catalog);
+        assert!(seeds.is_empty(), "{program}: {seeds:?}");
+    }
+
+    let program = "proc datasets library=work; quit;
+proc sort data=clin.dm(keep=flag) out=scratch; by flag; run;
+data scratch; flag='A'; run;";
+    let seeds = generate_seeds("scratch.sas", program, &spec, &catalog);
+    assert_eq!(seeds.iter().map(|seed| seed.expected_rule).collect::<Vec<_>>(), ["SAS040", "SAS041"], "{seeds:?}");
 }
 
 #[test]
