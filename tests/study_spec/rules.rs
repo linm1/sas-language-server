@@ -1,4 +1,10 @@
-use serde_json::json;
+use std::thread;
+use std::time::Duration;
+
+use lsp_server::{Connection, Message, Notification, Request, RequestId, Response};
+use lsp_types::Url;
+use sas_language_server::server::Server;
+use serde_json::{Value, json};
 
 use super::{Workspace, assert_findings, study_settings, workbook};
 
@@ -35,10 +41,10 @@ quit;
 data scratch;
 set clin.dm(where=(studyid.ignored = "ABC"));
 run;
+proc compare base=work.copy compare=clin.dm(keep=badcompare);
+run;
 "#);
     let (_, report, _) = ws.check(study_settings(), &["inputs.sas"]);
-    // SPEC-QUESTION: For alias.column, “at the name” could mean the qualified expression or its column.
-    // The variable name starts after the dot.
     assert_findings(
         &report["files"][0],
         &[
@@ -52,7 +58,63 @@ run;
             ("SAS040", 19, 29, &["DM", "BADPROC"]),
             ("SAS040", 23, 12, &["DM", "BADSELECT"]),
             ("SAS040", 23, 26, &["QS", "BADTABLE"]),
+            ("SAS040", 31, 50, &["DM", "BADCOMPARE"]),
         ],
+    );
+}
+
+#[test]
+fn lsp_publishes_sas040_with_its_rule_code_from_initialization_options() {
+    let ws = Workspace::with_workbook("lsp-diagnostics");
+    let root_uri = Url::from_file_path(&ws.root).unwrap();
+    let uri = Url::from_file_path(ws.root.join("opened.sas")).unwrap();
+    let (server, client) = Connection::memory();
+    let server = thread::spawn(move || Server::serve(&server).unwrap());
+    let send = |message: Message| client.sender.send(message).unwrap();
+    let notify = |method: &str, params| send(Notification::new(method.into(), params).into());
+    let receive = || loop {
+        match client.receiver.recv_timeout(Duration::from_secs(10)).expect("the server answers") {
+            Message::Request(request) => send(Response::new_ok(request.id, Value::Null).into()),
+            message => break message,
+        }
+    };
+    let request = |id, method: &str, params| {
+        let id = RequestId::from(id);
+        send(Request::new(id.clone(), method.into(), params).into());
+        loop {
+            if let Message::Response(response) = receive()
+                && response.id == id
+            {
+                assert!(response.error.is_none(), "{method}: {response:?}");
+                break;
+            }
+        }
+    };
+    request(
+        1,
+        "initialize",
+        json!({"capabilities": {}, "rootUri": root_uri, "initializationOptions": study_settings()}),
+    );
+    notify("initialized", json!({}));
+    notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "sas", "version": 1,
+            "text": "data scratch; set clin.dm(keep=absent); run;\n"}}),
+    );
+    let diagnostics = loop {
+        if let Message::Notification(notification) = receive()
+            && notification.method == "textDocument/publishDiagnostics"
+            && notification.params["uri"] == uri.as_str()
+        {
+            break notification.params;
+        }
+    };
+    request(2, "shutdown", Value::Null);
+    notify("exit", Value::Null);
+    server.join().unwrap();
+    assert!(
+        diagnostics["diagnostics"].as_array().unwrap().iter().any(|item| item["code"] == "SAS040"),
+        "{diagnostics}"
     );
 }
 
@@ -156,7 +218,7 @@ term = "external codelist";
 flag = "A";
 flag = "B";
 flag = "C";
-fallback = "OK";
+fallback = "1";
 fallback = "wrong";
 paramcd = " MARKA";
 extra = "unused list";
@@ -164,24 +226,23 @@ run;
 "#,
     );
     let (_, report, _) = ws.check(study_settings(), &["codelist.sas"]);
-    // SPEC-QUESTION: “At the constant” is read as the opening quote, the start of the SAS token.
     assert_findings(
         &report["files"][0],
         &[
-            ("SAS041", 2, 11, &["ADXX", "PARAMCD"]),
-            ("SAS041", 3, 15, &["ADXX", "PARAMCD"]),
-            ("SAS041", 4, 15, &["ADXX", "PARAMCD"]),
-            ("SAS041", 5, 15, &["ADXX", "PARAMCD"]),
-            ("SAS041", 6, 15, &["ADXX", "PARAMCD"]),
-            ("SAS041", 7, 15, &["ADXX", "PARAMCD"]),
-            ("SAS041", 8, 25, &["ADXX", "PARAMCD"]),
-            ("SAS041", 8, 33, &["ADXX", "PARAMCD"]),
-            ("SAS041", 9, 20, &["ADXX", "PARAMCD"]),
-            ("SAS041", 10, 4, &["ADXX", "PARAMCD"]),
-            ("SAS041", 11, 11, &["ADXX", "PARAMCD"]),
-            ("SAS041", 24, 8, &["ADXX", "FLAG"]),
-            ("SAS041", 26, 12, &["ADXX", "FALLBACK"]),
-            ("SAS041", 27, 11, &["ADXX", "PARAMCD"]),
+            ("SAS041", 2, 11, &["PARAMCD"]),
+            ("SAS041", 3, 15, &["PARAMCD"]),
+            ("SAS041", 4, 15, &["PARAMCD"]),
+            ("SAS041", 5, 15, &["PARAMCD"]),
+            ("SAS041", 6, 15, &["PARAMCD"]),
+            ("SAS041", 7, 15, &["PARAMCD"]),
+            ("SAS041", 8, 25, &["PARAMCD"]),
+            ("SAS041", 8, 33, &["PARAMCD"]),
+            ("SAS041", 9, 20, &["PARAMCD"]),
+            ("SAS041", 10, 4, &["PARAMCD"]),
+            ("SAS041", 11, 11, &["PARAMCD"]),
+            ("SAS041", 24, 8, &["FLAG"]),
+            ("SAS041", 26, 12, &["FALLBACK"]),
+            ("SAS041", 27, 11, &["PARAMCD"]),
         ],
     );
 }
@@ -215,7 +276,6 @@ quit;
     );
     ws.write("scratch.sas", "data scratch; paramcd = \"BOGUS\"; run;\n");
     let (_, report, _) = ws.check(study_settings(), &["sort.sas", "query.sas", "scratch.sas"]);
-    // SPEC-QUESTION: When multiple datasets supply a codelist, the contract does not say which dataset to name.
     assert_findings(&report["files"][0], &[("SAS041", 7, 11, &["PARAMCD"])]);
     assert_findings(&report["files"][1], &[("SAS041", 5, 42, &["PARAMCD"]), ("SAS041", 7, 8, &["PARAMCD"])]);
     assert_findings(&report["files"][2], &[]);
@@ -250,20 +310,18 @@ run;
 data adxx(keep=studyid %names() typo);
 run;
 data adxx;
-keep studyid-adtc;
+keep studyid-adtc unknown_range;
 run;
 data adxx;
-keep studyid--adtc;
+keep studyid--adtc unknown_order;
 run;
 data adxx;
-keep studyid:;
+keep studyid: unknown_prefix;
 run;
 "#,
     );
     let (_, report, _) = ws.check(study_settings(), &["keep.sas"]);
     let missing: &[&str] = &["ADXX", "ADTC", "PARAMCD", "AVAL", "FLAG", "TERM", "ADT", "PLAIN", "FALLBACK"];
-    // SPEC-QUESTION: SAS043 explicitly skips shorthand lists. SAS042 has no such clause.
-    // The shorthand cases use names the target already has, so they do not settle how SAS042 treats shorthand.
     assert_findings(
         &report["files"][0],
         &[
@@ -333,7 +391,6 @@ run;
 "#,
     );
     let (_, report, _) = ws.check(study_settings(), &["attributes.sas"]);
-    // SPEC-QUESTION: “At the value” is read as the opening quote or dollar sign when present.
     assert_findings(
         &report["files"][0],
         &[

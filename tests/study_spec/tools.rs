@@ -70,7 +70,7 @@ fn lookup_reads_workbook_metadata_in_position_order_including_saved_formulas() {
     assert_eq!(flag["parameters"], json!(["~WHERE PARAMCD ~EQ MARKA", "~WHERE PARAMCD ~EQ MARKB"]));
     assert_eq!(flag["derivation"], "First marker\nSecond marker");
     assert_eq!(flag["mapping"], "Run pick marker");
-    // SPEC-QUESTION: The union of two named lists is checked by SAS041. The contract does not name its lookup key.
+    assert!(flag["codelist"].as_str().unwrap().eq_ignore_ascii_case("Flags_B, Flags_A"), "{flag}");
     for key in ["length", "codelist"] {
         assert_eq!(vars[5].get(key), Some(&Value::Null), "{}", vars[5]);
     }
@@ -78,6 +78,22 @@ fn lookup_reads_workbook_metadata_in_position_order_including_saved_formulas() {
     assert_eq!(vars[6]["format"], "DATE9");
     assert_eq!(vars[7].get("type"), Some(&Value::Null));
     assert_eq!(vars[8]["type"], "char");
+    assert!(vars[8]["codelist"].as_str().unwrap().eq_ignore_ascii_case("Fallback"), "{}", vars[8]);
+    let codelists: serde_json::Map<_, _> = result["codelists"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(name, entries)| (name.to_ascii_uppercase(), entries.clone()))
+        .collect();
+    assert_eq!(
+        Value::Object(codelists),
+        json!({
+            "ADXX.PARAMCD": [{"code": "MARKA", "decode": "Marker A"}],
+            "FLAGS_A": [{"code": "A", "decode": "Flag A"}],
+            "FLAGS_B": [{"code": "B", "decode": "Flag B"}],
+            "FALLBACK": [{"code": "1", "decode": "Whole number code"}]
+        })
+    );
     let mut methods = result["methods"].as_array().unwrap().clone();
     methods.sort_by_key(|method| method["oid"].as_str().unwrap().to_owned());
     assert_eq!(
@@ -117,6 +133,9 @@ fn lookup_filters_metadata_and_codelists_in_requested_order() {
             {"oid": "MT.STUDY", "name": "Study derivation", "description": "Derive the synthetic study identifier."}
         ])
     );
+    let source = mcp.ok("spec_lookup", json!({"dataset": "dm", "variables": ["paramcd"]}));
+    assert_eq!(source["variables"][0]["codelist"], "SourceCodes");
+    assert_eq!(source["codelists"], json!({"SourceCodes": [{"code": "SOURCE", "decode": "Source marker"}]}));
 }
 
 #[test]
@@ -203,11 +222,17 @@ fn unusable_workbooks_warn_once_per_change_without_failing_check() {
     workbook::unusable(&missing_sheet, "Codelist", &["Codelist Name"]);
     workbook::unusable(&ws.root.join("missing-dataset.xlsx"), "Variable Metadata", &["Variable Name"]);
     workbook::unusable(&ws.root.join("missing-variable.xlsx"), "Variable Metadata", &["Dataset Name"]);
+    ws.write("corrupt.xlsx", "Plain text in place of a workbook.\n");
+    let invalid_files =
+        ["missing-sheet.xlsx", "missing-dataset.xlsx", "missing-variable.xlsx", "missing.xlsx", "corrupt.xlsx"];
     ws.write("program.sas", "data scratch; set clin.dm(keep=absent); run;\n");
-    let invalid = json!({"specWorkbooks": ["missing-sheet.xlsx", "missing-dataset.xlsx", "missing-variable.xlsx"]});
+    let invalid = json!({"specWorkbooks": invalid_files});
     let (exit, report, stderr) = ws.check(invalid, &["program.sas"]);
     assert_eq!(exit, 0, "{report}");
     assert_findings(&report["files"][0], &[]);
+    for file in invalid_files {
+        assert_eq!(stderr.lines().filter(|line| line.contains(file)).count(), 1, "{file}: {stderr}");
+    }
     for (file, reason) in [
         ("missing-sheet.xlsx", "Variable Metadata"),
         ("missing-dataset.xlsx", "Dataset Name"),
@@ -216,9 +241,8 @@ fn unusable_workbooks_warn_once_per_change_without_failing_check() {
         assert!(stderr.lines().any(|line| line.contains(file) && line.contains(reason)), "{stderr}");
     }
 
-    let settings = json!({
-        "specWorkbooks": ["missing-sheet.xlsx", "missing-dataset.xlsx", "missing-variable.xlsx", "study.xlsx"]
-    });
+    let configured_files: Vec<_> = invalid_files.into_iter().chain(["study.xlsx"]).collect();
+    let settings = json!({"specWorkbooks": configured_files});
     let (exit, report, _) = ws.check(settings.clone(), &["program.sas"]);
     assert_eq!(exit, 1, "{report}");
     assert_findings(&report["files"][0], &[("SAS040", 1, 32, &["DM", "ABSENT"])]);
@@ -227,26 +251,34 @@ fn unusable_workbooks_warn_once_per_change_without_failing_check() {
         let result = mcp.ok("spec_lookup", json!({}));
         assert_eq!(names(&result, "datasets"), ["DM", "ADXX", "QS"]);
         let skipped = result["not_checked"].as_array().unwrap();
-        assert_eq!(skipped.len(), 3, "{result}");
-        for name in ["missing-sheet.xlsx", "missing-dataset.xlsx", "missing-variable.xlsx"] {
+        assert_eq!(skipped.len(), invalid_files.len(), "{result}");
+        for name in invalid_files {
             assert!(skipped.iter().any(|entry| entry.to_string().contains(name)), "{result}");
         }
     }
     let size = fs::metadata(&missing_sheet).unwrap().len();
     workbook::unusable(&missing_sheet, "Ignored synthetic metadata", &["XYZ-101 has no variable metadata sheet"]);
     assert_ne!(fs::metadata(&missing_sheet).unwrap().len(), size);
+    ws.write("missing.xlsx", "Now present as plain text.\n");
+    ws.write("corrupt.xlsx", "Revised plain text, still in place of an Excel workbook.\n");
     for _ in 0..2 {
         let result = mcp.ok("spec_lookup", json!({}));
-        assert_eq!(result["not_checked"].as_array().unwrap().len(), 3, "{result}");
+        assert_eq!(result["not_checked"].as_array().unwrap().len(), invalid_files.len(), "{result}");
     }
     let unchanged_size = fs::metadata(&missing_sheet).unwrap();
     let later = unchanged_size.modified().unwrap() + Duration::from_secs(2);
     File::options().write(true).open(&missing_sheet).unwrap().set_modified(later).unwrap();
     assert_eq!(fs::metadata(&missing_sheet).unwrap().len(), unchanged_size.len());
-    assert_eq!(mcp.ok("spec_lookup", json!({}))["not_checked"].as_array().unwrap().len(), 3);
+    assert_eq!(mcp.ok("spec_lookup", json!({}))["not_checked"].as_array().unwrap().len(), invalid_files.len());
     drop(mcp);
     let log = fs::read_to_string(ws.base.join("mcp.stderr")).unwrap();
-    for (file, count) in [("missing-sheet.xlsx", 3), ("missing-dataset.xlsx", 1), ("missing-variable.xlsx", 1)] {
+    for (file, count) in [
+        ("missing-sheet.xlsx", 3),
+        ("missing-dataset.xlsx", 1),
+        ("missing-variable.xlsx", 1),
+        ("missing.xlsx", 2),
+        ("corrupt.xlsx", 2),
+    ] {
         assert_eq!(log.lines().filter(|line| line.contains(file)).count(), count, "{log}");
     }
 }
@@ -305,6 +337,25 @@ fn assert_valid_scaffold(mcp: &mut super::Mcp, code: &str, dataset: &str) {
     assert_eq!(result["valid"], true, "{code}\n{result}");
     assert_eq!(result["summary"]["errors"], 0, "{result}");
     assert_findings(&result, &[]);
+}
+
+#[test]
+fn scaffold_rejects_missing_workbook_outside_spec_and_unknown_dataset() {
+    let ws = Workspace::with_workbook("scaffold-errors");
+    workbook::second(&ws.base.join("outside.xlsx"), "Outside synthetic workbook");
+    let mut mcp = ws.mcp(json!({}));
+    assert_eq!(
+        mcp.error("scaffold_dataset", json!({"dataset": "adxx"})),
+        "No specification workbook: set specWorkbooks or pass spec."
+    );
+    assert_eq!(
+        mcp.error("scaffold_dataset", json!({"dataset": "adxx", "spec": "../outside.xlsx"})),
+        "Path is outside the workspace roots: ../outside.xlsx"
+    );
+    assert_eq!(
+        mcp.error("scaffold_dataset", json!({"dataset": "missing", "spec": "study.xlsx"})),
+        "Unknown dataset: MISSING. Datasets: DM, ADXX, QS"
+    );
 }
 
 #[test]

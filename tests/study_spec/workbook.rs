@@ -45,8 +45,8 @@ pub(super) fn study(path: &Path) {
     row(variables, 3, &["studyid", "adxx", "", "", "", "*ALL*", "Study Identifier", " TEXT ", "", "", "", "Read XYZ-101 via mt.study.", "  "]);
     row(variables, 4, &["adtc", "adxx", "", "", "", "*ALL*", "ISO Date", "date"]);
     row(variables, 5, &["extra", "adxx", "", "not used", "", "*ALL*", "Excluded", "text"]);
-    row(variables, 6, &["flag", "adxx", "", "NOT USED", "", "~WHERE PARAMCD ~EQ MARKA", "Marker Flag", "text", "~ASDATA", "", "Flags_A", "First marker", "Run pick marker"]);
-    row(variables, 7, &["FLAG", "ADXX", "", "", "", "~WHERE PARAMCD ~EQ MARKB", "Other Label", "integer", "", "", "Flags_B", "Second marker", "Run pick marker"]);
+    row(variables, 6, &["flag", "adxx", "", "NOT USED", "", "~WHERE PARAMCD ~EQ MARKA", "Marker Flag", "text", "~ASDATA", "", "Flags_B", "First marker", "Run pick marker"]);
+    row(variables, 7, &["FLAG", "ADXX", "", "", "", "~WHERE PARAMCD ~EQ MARKB", "Other Label", "integer", "", "", "Flags_A", "Second marker", "Run pick marker"]);
     row(variables, 8, &["term", "adxx", "", "", "", "*ALL*", "Dictionary Term", "text", "~ASDATA", "", "~EXTERNAL:MedDRA"]);
     row(variables, 9, &["adt", "adxx", "", "", "", "*ALL*", "Analysis Date", "integer", "", "date9."]);
     row(variables, 10, &["plain", "adxx", "", "", "", "*ALL*", "Plain Variable", " "]);
@@ -71,18 +71,19 @@ pub(super) fn study(path: &Path) {
 
     let codes = sheet(&mut book, "Codelist", &["Codelist Name", "Code", "Decode"]);
     for (index, cells) in (1..).zip([
-        ["ADXX.PARAMCD", "MARKA  ", "Marker A"],
+        ["ADXX.PARAMCD", "MARKA  ", "Marker A  "],
         ["SourceCodes", "SOURCE", "Source marker"],
         ["DM.PARAMCD", "SHADOWED", "Shadowed domain code"],
         ["PARAMCD", "SHADOWED", "Shadowed fallback code"],
         ["flags_a", "A", "Flag A"],
         ["FLAGS_B", "B", "Flag B"],
         ["~EXTERNAL:MedDRA", " ", ""],
-        ["Fallback", "OK", "Fallback code"],
+        ["Fallback", "", "Whole number code"],
         ["ADXX.EXTRA", "E", "Excluded code"],
     ]) {
         row(codes, index, &cells);
     }
+    codes.write_number(8, 1, 1.0).unwrap();
     let methods = sheet(&mut book, "Methods and Comments", &["Method Name", "OID", "Description"]);
     row(methods, 1, &["Study derivation", "MT.STUDY", "Derive the synthetic study identifier."]);
     row(methods, 2, &["Pick Marker", "MT.FLAG", "Pick a synthetic marker."]);

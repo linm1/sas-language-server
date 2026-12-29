@@ -1,4 +1,4 @@
-//! Study-mode contract tests through the check CLI and the MCP agent tools.
+//! Study-mode contract tests through the check CLI, the MCP agent tools and LSP.
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
@@ -158,6 +158,9 @@ fn assert_findings(result: &Value, expected: &[ExpectedFinding<'_>]) {
     assert_eq!(actual, positions, "{result}");
     for (finding, (_, _, _, names)) in findings.iter().zip(expected) {
         assert_eq!(finding["severity"], "warning", "{finding}");
+        assert!(finding["hint"].as_str().is_some_and(|hint| !hint.trim().is_empty()), "{finding}");
+        assert!(finding["end_line"].as_u64().is_some(), "{finding}");
+        assert!(finding["end_column"].as_u64().is_some(), "{finding}");
         let message = finding["message"].as_str().unwrap();
         for name in names {
             assert!(message.contains(name), "{name} is missing from {message}");
