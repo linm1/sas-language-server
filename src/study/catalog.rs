@@ -151,7 +151,10 @@ pub fn created<'a>(
 
 /// Returns the text inside the parentheses that follow the name of a call, without its comments.
 fn arguments(text: &str, name_end: usize) -> String {
-    let after = text[name_end..].trim_start();
+    let mut after = text[name_end..].trim_start();
+    while let Some(comment) = after.strip_prefix("/*") {
+        after = comment.find("*/").map_or("", |end| comment[end + 2..].trim_start());
+    }
     let Some(inside) = after.strip_prefix('(') else { return String::new() };
     let mut found = String::new();
     let mut depth = 0usize;
@@ -269,6 +272,9 @@ mod tests {
         assert_eq!(arguments(text, 2), "a,   b=\"x)\", c=%f(1, 2)");
         assert_eq!(arguments("%m;", 2), "");
         assert_eq!(arguments("%m(a /* open", 2), "a  ");
+        assert_eq!(arguments("%m /* c */ (a)", 2), "a");
+        assert_eq!(arguments("%m/* ( */\n/**/(a=1)", 2), "a=1");
+        assert_eq!(arguments("%m /* open (a)", 2), "");
     }
 
     #[test]

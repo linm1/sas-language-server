@@ -3,6 +3,8 @@
 
 #[path = "study_catalog/harness.rs"]
 mod harness;
+#[path = "study_catalog/review_b.rs"]
+mod review_b;
 
 use std::fs;
 use std::path::Path;

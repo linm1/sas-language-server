@@ -7,6 +7,10 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use serde_json::{Value, json};
 
+#[path = "study_spec/review_a.rs"]
+mod review_a;
+#[path = "study_spec/review_b.rs"]
+mod review_b;
 #[path = "study_spec/rules.rs"]
 mod rules;
 #[path = "study_spec/tools.rs"]

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use super::macro_code::{after_name, attached, skipped_where};
 use super::{Column, Name, Parser, Read, Table, after_group, closing, identifier, is, quoted};
 use crate::diagnostics::semantic::lex::Token;
 
@@ -91,10 +92,9 @@ impl Parser {
         if pass_through || is(tokens.first(), "execute") {
             return;
         }
-        if is(tokens.first(), "create")
-            && is(tokens.get(1), "table")
-            && let Some(table) = tokens.get(2).and_then(|token| self.table(token))
-        {
+        let starts = |first: &str, second: &str| is(tokens.first(), first) && is(tokens.get(1), second);
+        let creates_table = starts("create", "table");
+        if creates_table && let Some(table) = self.table_at(tokens, 2) {
             self.program.writes.push(table);
         }
         self.comparisons(tokens);
@@ -105,9 +105,22 @@ impl Parser {
             let bound = self.tables_of_query(&block.tokens);
             aliases.push(bound);
         }
+        // The name that a statement creates or inserts into is a table and no `alias.column`.
+        if (creates_table || starts("create", "view") || starts("insert", "into"))
+            && let Some(token) = tokens.get(2)
+            && let Some(first) = aliases.first_mut()
+        {
+            first.places.push(token.start);
+        }
         for (index, block) in blocks.iter().enumerate() {
             self.columns(index, block, &blocks, &aliases);
             self.selected_constants(&block.tokens);
+        }
+        let skipped = skipped_where(tokens);
+        if !skipped.is_empty() {
+            let kept = |byte: usize| !skipped.iter().any(|clause| clause.contains(&byte));
+            self.program.columns.retain(|column| kept(column.name.start));
+            self.program.constants.retain(|constant| kept(constant.start));
         }
     }
 
@@ -124,6 +137,9 @@ impl Parser {
                 let mut table = None;
                 if tokens[at].text == "(" {
                     at = after_group(tokens, at);
+                } else if attached(tokens, at) {
+                    aliases.places.push(tokens[at].start);
+                    at = after_name(tokens, at);
                 } else {
                     table = self.table(tokens[at]);
                     if table.is_none() {
@@ -188,7 +204,7 @@ impl Parser {
         let Some(select) = tokens.iter().position(|token| token.text == "select") else { return };
         let end = tokens.iter().position(|token| token.text == "from").unwrap_or(tokens.len());
         for index in select + 1..end {
-            let starts = matches!(tokens[index - 1].text.as_str(), "select" | "distinct" | ",");
+            let starts = matches!(tokens[index - 1].text.as_str(), "select" | "distinct" | "unique" | ",");
             let ends = tokens.get(index + 3).is_none_or(|token| {
                 matches!(token.text.as_str(), "," | "format" | "from" | "informat" | "label" | "length")
             });
@@ -200,6 +216,19 @@ impl Parser {
             {
                 self.constant(variable, tokens[index]);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::read;
+
+    #[test]
+    fn takes_a_constant_after_unique_as_after_distinct() {
+        for word in ["distinct", "unique"] {
+            let program = read(&format!("proc sql; select {word} 'a' as v from lib.t; quit;"));
+            assert_eq!(program.constants.len(), 1, "{word}");
         }
     }
 }

@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use super::Specs;
 use super::program::{self, DataStep, Keep, Program, Table, Value};
-use super::workbook::{Dataset, SasType, Variable};
+use super::workbook::{Dataset, SasType, Variable, written_format};
 use crate::diagnostics::Finding;
 use crate::document::Document;
 use crate::workspace::Workspace;
@@ -219,10 +219,11 @@ impl<'a> Check<'a> {
     fn keep_names(&mut self, step: &DataStep, targets: &[Target]) {
         const HINT: &str = "Keep only variables of the specification.";
         for name in step.keeps.iter().flat_map(|keep| &keep.names) {
-            let has =
-                |target: &Target| target.dataset.variable(renamed(&name.text, [&step.rename, target.rename])).is_some();
-            if !targets.iter().any(has) {
-                let message = absent(targets[0].dataset, &name.text);
+            let lacks = |target: &&Target| {
+                target.dataset.variable(renamed(&name.text, [&step.rename, target.rename])).is_none()
+            };
+            if let Some(target) = targets.iter().find(lacks) {
+                let message = absent(target.dataset, &name.text);
                 self.report("SAS042", (name.start, name.end), message, HINT);
             }
         }
@@ -263,25 +264,17 @@ impl<'a> Check<'a> {
         self.report("SAS043", (keep.start, keep.end), message, "Add the variables to the KEEP list.");
     }
 
-    /// Reports SAS044 for a value that differs from the specification of every target that has the variable.
+    /// Reports SAS044 once for a value that differs from the specification of a target that has the variable.
     fn attributes(&mut self, step: &DataStep, targets: &[Target]) {
         for attribute in &step.attributes {
-            let mut messages = Vec::new();
-            let mut matches = false;
-            for target in targets {
+            let message = targets.iter().find_map(|target| {
                 let name = renamed(&attribute.variable, [&step.rename, target.rename]);
-                let Some(variable) = target.dataset.variable(name) else { continue };
-                match difference(variable, &attribute.value) {
-                    Some(expected) => messages.push(format!(
-                        "The {} of {} in {} is {expected}",
-                        kind(&attribute.value),
-                        variable.name,
-                        target.dataset.name
-                    )),
-                    None => matches = true,
-                }
-            }
-            if let Some(message) = messages.into_iter().next().filter(|_| !matches) {
+                let variable = target.dataset.variable(name)?;
+                let expected = difference(variable, &attribute.value)?;
+                let kind = kind(&attribute.value);
+                Some(format!("The {kind} of {} in {} is {expected}", variable.name, target.dataset.name))
+            });
+            if let Some(message) = message {
                 let bytes = (attribute.start, attribute.end);
                 self.report("SAS044", bytes, message, "Use the value of the specification.");
             }
@@ -291,9 +284,28 @@ impl<'a> Check<'a> {
 
 /// Returns true when the derivation or mapping text of a variable holds a value in double or single quotation marks.
 fn quotes(variable: &Variable, value: &str) -> bool {
-    let quoted = [format!("\"{value}\""), format!("'{value}'")];
     let mut texts = [&variable.derivation, &variable.mapping].into_iter().flatten();
-    texts.any(|text| quoted.iter().any(|quoted| text.contains(quoted.as_str())))
+    texts.any(|text| quoted_texts(text).any(|quoted| quoted == value))
+}
+
+/// Returns the quoted texts, read from left to right, each from an opening mark to the next mark of the same kind. A
+/// `'` after a letter or digit is an apostrophe and opens no text.
+fn quoted_texts(text: &str) -> impl Iterator<Item = &str> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        while let Some(found) = text[at..].find(['"', '\'']) {
+            let open = at + found;
+            let mark = &text[open..=open];
+            at = open + 1;
+            let apostrophe = mark == "'" && text[..open].ends_with(char::is_alphanumeric);
+            if !apostrophe && let Some(length) = text[at..].find(mark) {
+                let inner = &text[at..at + length];
+                at += length + 1;
+                return Some(inner);
+            }
+        }
+        None
+    })
 }
 
 fn absent(dataset: &Dataset, name: &str) -> String {
@@ -338,7 +350,7 @@ fn difference(variable: &Variable, value: &Value) -> Option<String> {
         }
         Value::Format(format) => {
             let expected = variable.format.as_deref()?;
-            (!format.trim_end_matches('.').eq_ignore_ascii_case(expected)).then(|| format!("{expected}."))
+            (!format.trim_end_matches('.').eq_ignore_ascii_case(expected)).then(|| written_format(expected))
         }
     }
 }
@@ -364,11 +376,21 @@ mod tests {
         "Comments / Mapping instructions",
     ];
 
-    /// Returns a workbook of the `Variable Metadata` rows, with the codelist `DT` that holds `DERIVED`.
+    const TYPED_HEADERS: [&str; 5] = ["Dataset Name", "Variable Name", "Variable Type", "Length", "Display Format"];
+
     fn specs(rows: &[[&str; 6]], librefs: &[&str]) -> Specs {
+        book(HEADERS, rows, librefs)
+    }
+
+    fn typed(rows: &[[&str; 5]]) -> Specs {
+        book(TYPED_HEADERS, rows, &[])
+    }
+
+    /// Returns a workbook of the `Variable Metadata` rows, with the codelist `DT` that holds `DERIVED`.
+    fn book<const N: usize>(headers: [&str; N], rows: &[[&str; N]], librefs: &[&str]) -> Specs {
         let mut writer = Writer::new();
         let variables = writer.add_worksheet().set_name("Variable Metadata").unwrap();
-        for (row, cells) in (0u32..).zip(std::iter::once(&HEADERS).chain(rows)) {
+        for (row, cells) in (0u32..).zip(std::iter::once(&headers).chain(rows)) {
             for (column, value) in (0u16..).zip(cells) {
                 variables.write_string(row, column, *value).unwrap();
             }
@@ -384,10 +406,17 @@ mod tests {
         Specs { books: vec![Book { workbook, librefs }], not_checked: Vec::new() }
     }
 
-    fn rules(specs: &Specs, text: &str, target: Option<&str>) -> Vec<&'static str> {
+    fn document(text: &str) -> Document {
         let uri = Url::parse("file:///program.sas").unwrap();
-        let document = Document::new(uri, Dialect::Sas, 0, text.to_string(), Encoding::Utf16);
-        findings(specs, &document, target).iter().map(|finding| finding.rule).collect()
+        Document::new(uri, Dialect::Sas, 0, text.to_string(), Encoding::Utf16)
+    }
+
+    fn rules(specs: &Specs, text: &str, target: Option<&str>) -> Vec<&'static str> {
+        findings(specs, &document(text), target).iter().map(|finding| finding.rule).collect()
+    }
+
+    fn messages(specs: &Specs, text: &str) -> Vec<String> {
+        findings(specs, &document(text), None).into_iter().map(|finding| finding.message).collect()
     }
 
     #[test]
@@ -435,5 +464,131 @@ mod tests {
             let text = format!("data adxx; set adam.adyy; dtype = '{value}'; run;");
             assert_eq!(rules(&specs, &text, None), ["SAS041"], "{value}");
         }
+    }
+
+    #[test]
+    fn checks_each_output_of_a_step_that_is_a_target() {
+        let specs = typed(&[
+            ["ADXX", "FLAG", "text", "1", ""],
+            ["ADXX", "ID", "integer", "8", ""],
+            ["ADYY", "FLAG", "text", "5", ""],
+        ]);
+        let text = "data adxx adyy; length flag $1; flag='Y'; id=1; keep flag id; run;";
+        assert_eq!(messages(&specs, text), ["ADYY has no variable ID", "The length of FLAG in ADYY is $5"]);
+        // A name that no output has and a value that no output takes get one finding each.
+        let text = "data adxx adyy; length flag $2; keep flag id other; run;";
+        assert_eq!(rules(&specs, text, None), ["SAS042", "SAS042", "SAS044"]);
+    }
+
+    #[test]
+    fn writes_a_display_format_with_a_period_only_when_it_has_none() {
+        let specs = typed(&[
+            ["ADXX", "AVAL", "float", "8", "8.2"],
+            ["ADXX", "ADT", "integer", "8", "date9."],
+            ["ADXX", "N", "integer", "8", "8."],
+        ]);
+        let text = "data adxx; format aval 8.3 adt date7. n z8.; keep aval adt n; run;";
+        assert_eq!(
+            messages(&specs, text),
+            [
+                "The format of AVAL in ADXX is 8.2",
+                "The format of ADT in ADXX is DATE9.",
+                "The format of N in ADXX is 8."
+            ]
+        );
+        let code = crate::study::tools::scaffold(&specs, "adxx", None).unwrap();
+        let code = code["code"].as_str().unwrap();
+        for format in ["format=8.2\n", "format=DATE9.\n", "format=8.\n"] {
+            assert!(code.contains(format), "{code}");
+        }
+        assert_eq!(rules(&specs, code, None), [""; 0], "{code}");
+    }
+
+    #[test]
+    fn pairs_the_quotation_marks_of_a_derivation_from_left_to_right() {
+        let specs = specs(
+            &[
+                ["ADXX", "DTYPE", "", "DT", "Use 'Y'/'N' or \"A\",\"B\"", ""],
+                ["ADXX", "DTYPE", "", "DT", "", "The subject's value is 'C', else \"it's\" and 5' 'D'"],
+            ],
+            &[],
+        );
+        for value in ["Y", "N", "A", "B", "C", "it''s", "D"] {
+            let text = format!("data adxx; dtype = '{value}'; run;");
+            assert_eq!(rules(&specs, &text, None), [""; 0], "{value}");
+        }
+        for value in ["/", ",", "or", "else"] {
+            let text = format!("data adxx; dtype = '{value}'; run;");
+            assert_eq!(rules(&specs, &text, None), ["SAS041"], "{value}");
+        }
+    }
+
+    #[test]
+    fn skips_a_where_option_or_clause_that_holds_macro_code() {
+        let specs = specs(&[["ADXX", "DTYPE", "", "DT", "", ""]], &[]);
+        for text in [
+            "data a; set adam.adxx(where=(dtype='BAD' and &predicate.)); run;",
+            "data a; set adam.adxx(where=(typo='Y' and %predicate)); run;",
+            "proc sort data=adam.adxx(where=(dtype='BAD' and &predicate.)) out=b; run;",
+            "proc sql; select * from adam.adxx a where a.typo='Y' and &predicate.; quit;",
+            "proc sql; select * from adam.adxx a where a.dtype='BAD' and &predicate. order by 1; quit;",
+            "proc sql; select * from adam.adxx a where (a.dtype='BAD' and &p) group by 1; quit;",
+            "proc sql; select * from adam.adxx(where=(dtype='BAD' and &p)); quit;",
+            "proc sql; select * from adam.adxx a where a.dtype in (select t.typo from adam.adxx t) and &p; quit;",
+        ] {
+            assert_eq!(rules(&specs, text, None), [""; 0], "{text}");
+        }
+        for (text, expected) in [
+            ("data a; set adam.adxx(where=(dtype='BAD' & dtype='DERIVED')); run;", vec!["SAS041"]),
+            ("proc sql; select a.typo from adam.adxx a where a.dtype='BAD' and &p; quit;", vec!["SAS040"]),
+            ("proc sql; select * from adam.adxx a where a.dtype='BAD' & a.dtype='DERIVED'; quit;", vec!["SAS041"]),
+            ("proc sql; select * from adam.adxx a where a.x='&y' and a.dtype='DERIVED'; quit;", vec!["SAS040"]),
+            (
+                "proc sql; select * from adam.adxx a where &p union select * from adam.adxx b where b.typo=1; quit;",
+                vec!["SAS040"],
+            ),
+        ] {
+            assert_eq!(rules(&specs, text, None), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_table_that_sql_creates_or_inserts_into_is_no_column() {
+        let specs = specs(&[["ADXX", "STUDYID", "", "", "", ""]], &[]);
+        for text in [
+            "proc sql; create table dm.adxx as select studyid from clin.adxx dm; quit;",
+            "proc sql; create view dm.v as select dm.studyid from clin.adxx as dm; quit;",
+            "proc sql; insert into dm.other select studyid from clin.adxx dm; quit;",
+            "proc sql; create table dm.adxx%suffix as select studyid from clin.adxx dm; quit;",
+        ] {
+            assert_eq!(rules(&specs, text, None), [""; 0], "{text}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_macro_code_is_attached_to_names_no_data_set() {
+        let specs = specs(&[["ADXX", "STUDYID", "", "", "", ""]], &[]);
+        for text in [
+            "data adxx%suffix; keep other; run;",
+            "data %prefix()adxx; keep other; run;",
+            "data adxx&suffix; keep other; run;",
+            "data a; set clin.adxx%suffix(keep=other); run;",
+            "data a; set %lib(clin)adxx(keep=other); run;",
+            "proc sort data=clin.adxx%suffix(keep=other) out=adxx%suffix; run;",
+            "proc sql; select a.other from clin.adxx%suffix a; quit;",
+            "proc sql; create table adxx%suffix as select * from x; quit; data b; run;",
+        ] {
+            assert_eq!(rules(&specs, text, None), [""; 0], "{text}");
+        }
+        for (text, expected) in [
+            ("data a; set clin.adxx %suffix; run;", 0),
+            ("data a; set clin.adxx %suffix; set clin.adxx(keep=other); run;", 1),
+            ("data a; set clin.adxx%suffix clin.adxx(keep=other); run;", 1),
+            ("proc sql; select b.other from clin.adxx%suffix a, clin.adxx b; quit;", 1),
+            ("%let s = xx; data a; set clin.ad&s(keep=other); run;", 1),
+        ] {
+            assert_eq!(rules(&specs, text, None).len(), expected, "{text}");
+        }
+        assert_eq!(rules(&specs, "data adxx %suffix; keep other; run;", None), ["SAS042", "SAS043"]);
     }
 }

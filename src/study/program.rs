@@ -6,12 +6,14 @@
 //! that holds `&` or `%` is left out, except for a data set name whose `%LET` value is known.
 
 mod attributes;
+mod macro_code;
 mod sql;
 
 use std::collections::HashMap;
 
 use crate::diagnostics::semantic::lex::{self, Token};
 use attributes::{attrib_statement, format_statement, label_statement, length_statement};
+use macro_code::{attached, holds_macro_code};
 
 /// A variable name with its bytes.
 #[derive(Clone, Debug)]
@@ -310,6 +312,12 @@ impl Parser {
             .then(|| Table { libref: libref.to_string(), member: member.to_string() })
     }
 
+    /// Returns the data set that the token at `at` names. A name that a macro call is attached to names none.
+    fn table_at(&self, tokens: &[&Token], at: usize) -> Option<Table> {
+        let token = tokens.get(at)?;
+        if attached(tokens, at) { None } else { self.table(token) }
+    }
+
     /// Reads the data set options whose parenthesis is at `open` and returns them with the index after them.
     fn options(&mut self, tokens: &[&Token], open: usize, compare: bool) -> (Options, usize) {
         let mut options = Options::default();
@@ -356,7 +364,7 @@ impl Parser {
                     }
                 }
                 "where" => {
-                    if compare {
+                    if compare && !holds_macro_code(value) {
                         self.comparisons(value);
                     }
                     if !dynamic(value) {
@@ -380,7 +388,7 @@ impl Parser {
                 at = after_group(tokens, after_group(tokens, at + 1));
                 continue;
             }
-            let table = self.table(token);
+            let table = self.table_at(tokens, at);
             let (options, next) = self.options(tokens, at + 1, true);
             at = next;
             if let Some(table) = table.filter(|table| table.member != "_null_") {
@@ -563,7 +571,7 @@ impl Parser {
             if !(read || WRITE_OPTIONS.contains(&token.text.as_str())) || !is(tokens.get(index + 1), "=") {
                 continue;
             }
-            let Some(table) = tokens.get(index + 2).and_then(|token| self.table(token)) else { continue };
+            let Some(table) = self.table_at(tokens, index + 2) else { continue };
             let (options, _) = self.options(tokens, index + 3, true);
             if read {
                 self.program.reads.push(Read { table, options });

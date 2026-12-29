@@ -93,6 +93,12 @@ fn looks_up_datasets_and_variables() {
     let mut bare = self::session(&root, json!({}));
     let none = call(&mut bare, "spec_lookup", json!({})).unwrap_err();
     assert!(none.starts_with("No specification workbook"), "{none}");
+    for (tool, arguments) in
+        [("spec_lookup", json!({ "spec": [] })), ("scaffold_dataset", json!({ "spec": [], "dataset": "adx" }))]
+    {
+        let empty = call(&mut session, tool, arguments).unwrap_err();
+        assert_eq!(empty, "No specification workbook: set specWorkbooks or pass spec.", "{tool}");
+    }
     fs::remove_dir_all(root).unwrap();
 }
 

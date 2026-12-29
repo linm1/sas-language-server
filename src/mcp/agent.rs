@@ -318,7 +318,10 @@ impl Session {
     /// Returns the workbooks of the `spec` argument, or else those of the settings, and what cannot be read of them
     /// and of the macro catalogues.
     fn specs(&self, arguments: &Arguments) -> Result<(Specs, Vec<String>), String> {
+        const NO_WORKBOOK: &str = "No specification workbook: set specWorkbooks or pass spec.";
         let given: Vec<&str> = match arguments.get("spec") {
+            // An empty array names no workbook, so the settings are not used.
+            Some(Value::Array(paths)) if paths.is_empty() => return Err(NO_WORKBOOK.to_string()),
             Some(Value::String(path)) => vec![path],
             Some(Value::Array(paths)) => paths.iter().filter_map(Value::as_str).collect(),
             _ => Vec::new(),
@@ -329,7 +332,7 @@ impl Session {
         } else if !self.settings().spec_workbooks.is_empty() {
             Specs::of_settings(self.settings(), &self.roots)
         } else {
-            return Err("No specification workbook: set specWorkbooks or pass spec.".to_string());
+            return Err(NO_WORKBOOK.to_string());
         };
         let mut not_checked = specs.not_checked.clone();
         not_checked.extend(Catalogs::of_settings(self.settings(), &self.roots).not_checked);

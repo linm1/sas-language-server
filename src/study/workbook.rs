@@ -62,6 +62,11 @@ pub enum SasType {
     Char,
 }
 
+/// Returns a display format as SAS writes it, with a `.` added when it holds none.
+pub fn written_format(format: &str) -> String {
+    if format.contains('.') { format.to_string() } else { format!("{format}.") }
+}
+
 #[derive(Debug, Default)]
 pub struct Variable {
     /// The name in upper case.

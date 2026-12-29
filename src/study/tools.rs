@@ -7,7 +7,7 @@ use serde_json::{Map, Value, json};
 use super::Specs;
 use super::catalog::CatalogMacro;
 use super::program::identifier;
-use super::workbook::{Dataset, SasType, Variable};
+use super::workbook::{Dataset, SasType, Variable, written_format};
 
 /// The longest line of a scaffold.
 const LINE_LIMIT: usize = 100;
@@ -150,7 +150,7 @@ fn attribute(variable: &Variable) -> String {
         parts.push(format!("label=\"{}\"", label.trim_end().replace('"', "\"\"")));
     }
     if let Some(format) = &variable.format {
-        parts.push(format!("format={format}."));
+        parts.push(format!("format={}", written_format(format)));
     }
     let mut text = String::new();
     for part in parts {
