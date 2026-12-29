@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use crate::diagnostics::semantic::lex::{self, Token};
 use attributes::{attrib_statement, format_statement, label_statement, length_statement};
-use macro_code::{attached, can_write_delete, generates, holds_macro_code, sas_code};
+use macro_code::{attached, generates, holds_macro_code, sas_code};
 
 /// A variable name with its bytes.
 #[derive(Clone, Debug)]
@@ -162,7 +162,7 @@ const BEFORE: [&str; 16] =
     ["(", ",", "&", "|", "!", "also", "and", "else", "having", "if", "not", "on", "or", "then", "until", "when"];
 
 /// The tokens after which a compared operand has ended.
-const AFTER: [&str; 23] = [
+const AFTER: [&str; 24] = [
     ")",
     ",",
     "&",
@@ -179,6 +179,7 @@ const AFTER: [&str; 23] = [
     "having",
     "inner",
     "intersect",
+    "into",
     "left",
     "natural",
     "or",
@@ -201,11 +202,6 @@ fn quoted(token: &Token) -> bool {
     token.text.starts_with(['\'', '"'])
 }
 
-/// Returns true when a token outside quotation marks holds macro code.
-fn dynamic(tokens: &[&Token]) -> bool {
-    tokens.iter().any(|token| !quoted(token) && token.text.contains(['&', '%']))
-}
-
 /// Returns true when names hold a list such as `a-z`, `a--z`, `a:` or `_numeric_`.
 fn name_list(tokens: &[&Token]) -> bool {
     tokens
@@ -215,7 +211,7 @@ fn name_list(tokens: &[&Token]) -> bool {
 
 /// Returns true when the names of a RENAME hold macro code or a name list.
 fn hides_names(tokens: &[&Token]) -> bool {
-    dynamic(tokens) || name_list(tokens)
+    holds_macro_code(tokens) || name_list(tokens)
 }
 
 /// Returns the number of `RENAME=` options of a statement that hide their names. A value without parentheses hides
@@ -344,7 +340,7 @@ impl Parser {
             let value = &inside[start + 2..*starts.get(place + 1).unwrap_or(&inside.len())];
             match inside[start].text.as_str() {
                 word @ ("keep" | "drop") => {
-                    let open = dynamic(value) || name_list(value);
+                    let open = holds_macro_code(value) || name_list(value);
                     let names: Vec<Name> = value
                         .iter()
                         .filter(|token| !open && identifier(&token.text))
@@ -523,7 +519,7 @@ impl Parser {
             }
             "keep" => {
                 let names = &tokens[1..];
-                let open = dynamic(names) || name_list(names);
+                let open = holds_macro_code(names) || name_list(names);
                 let names = names.iter().filter(|token| !open && identifier(&token.text)).map(|token| name(token));
                 let keep = Keep { start: first.start, end: first.end, names: names.collect(), open };
                 if let Some(step) = self.program.steps.last_mut() {
@@ -545,15 +541,15 @@ impl Parser {
                     }
                 }
             }
-            "label" => self.attributes(label_statement(tokens)),
-            "length" if !dynamic(tokens) && !name_list(tokens) => self.attributes(length_statement(tokens)),
-            "format" if !dynamic(tokens) && !name_list(tokens) => self.attributes(format_statement(tokens)),
-            "attrib" if !dynamic(tokens) && !name_list(tokens) => self.attributes(attrib_statement(tokens)),
+            "label" if !holds_macro_code(tokens) => self.attributes(label_statement(tokens)),
+            "length" if !holds_macro_code(tokens) && !name_list(tokens) => self.attributes(length_statement(tokens)),
+            "format" if !holds_macro_code(tokens) && !name_list(tokens) => self.attributes(format_statement(tokens)),
+            "attrib" if !holds_macro_code(tokens) && !name_list(tokens) => self.attributes(attrib_statement(tokens)),
             "if" => {
                 let then = tokens.iter().position(|token| token.text == "then");
                 let action = then.map_or(&[][..], |then| &tokens[then + 1..]);
                 // The condition of `then delete` selects records to remove.
-                if !matches!(action, [only] if only.text == "delete") && !can_write_delete(action) {
+                if !matches!(action, [only] if only.text == "delete") && !holds_macro_code(action) {
                     self.condition(&tokens[..then.unwrap_or(tokens.len())]);
                 }
                 if let Some(then) = then {

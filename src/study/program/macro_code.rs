@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use super::{after_group, closing, identifier, is, quoted};
+use super::{after_group, closing, identifier, is};
 use crate::diagnostics::semantic::lex::Token;
 
 /// The tokens that end a WHERE, ON or HAVING clause of PROC SQL outside parentheses. [`ends`] gives those of the
@@ -65,36 +65,13 @@ pub(super) fn sas_code<'a>(mut tokens: &'a [&'a Token]) -> (&'a [&'a Token], boo
     }
 }
 
-/// Returns true when a token outside quotation marks calls a macro or refers to a macro variable. A `&` that stands
-/// alone is the operator AND.
+/// Returns true when a token outside single quotation marks calls a macro or refers to a macro variable. A `&` that
+/// stands alone is the operator AND.
 pub(super) fn holds_macro_code(tokens: &[&Token]) -> bool {
     tokens.iter().any(|token| {
         let reference = token.text.contains('&') && !token.text.chars().all(|c| c == '&');
-        !quoted(token) && (reference || token.text.contains('%'))
+        !token.text.starts_with('\'') && (reference || token.text.contains('%'))
     })
-}
-
-/// Returns true when macro code in the action of an IF-THEN statement can write DELETE. An assignment to a variable
-/// whose name the text shows cannot, also when its value or its subscript holds macro code.
-pub(super) fn can_write_delete(action: &[&Token]) -> bool {
-    holds_macro_code(action) && !assignment(action)
-}
-
-/// Returns true when a statement assigns to a variable or to a subscripted name such as an array element.
-fn assignment(tokens: &[&Token]) -> bool {
-    if !tokens.first().is_some_and(|first| identifier(&first.text)) {
-        return false;
-    }
-    let mut depth = 0usize;
-    for token in &tokens[1..] {
-        match token.text.as_str() {
-            "(" | "[" | "{" => depth += 1,
-            ")" | "]" | "}" => depth = depth.saturating_sub(1),
-            text if depth == 0 => return text == "=",
-            _ => {}
-        }
-    }
-    false
 }
 
 /// Returns true when the name at `at` is only a part of a name, because a macro call is written directly before or
@@ -217,4 +194,28 @@ pub(super) fn skipped_clauses(tokens: &[&Token], table_names: &[usize]) -> Vec<R
         .collect();
     skipped.extend(skipped_from(tokens, table_names));
     skipped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::read;
+
+    #[test]
+    fn leaves_a_condition_unchecked_when_its_action_holds_macro_code() {
+        let constants = |statement: &str| read(&format!("data a; {statement}; run;")).constants.len();
+        for action in ["y=&value", "y{&i}=1", "y=\"&value\"", "y=\"50%\""] {
+            assert_eq!(constants(&format!("if x='BAD' then {action}")), 0, "{action}");
+        }
+        for action in ["y=1", "y=a & b", "output"] {
+            assert_eq!(constants(&format!("if x='BAD' then {action}")), 1, "{action}");
+        }
+    }
+
+    #[test]
+    fn skips_a_statement_that_holds_double_quoted_macro_code() {
+        let step = |statement: &str| read(&format!("data a; {statement}; run;")).steps.remove(0);
+        assert_eq!(step("attrib x length=8 label=\"&l\"").attributes.len(), 0);
+        assert_eq!(step("attrib x length=8 label='&l'").attributes.len(), 1);
+        assert!(read("data a; if x=\"&v\" or y='BAD' then z=1; run;").constants.is_empty());
+    }
 }

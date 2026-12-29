@@ -652,7 +652,6 @@ mod tests {
             "where dtype='BAD' & x=1",
             "if dtype='BAD' & x=1 then y=1",
             "if &p then dtype='BAD'",
-            "if dtype='BAD' then y=&value",
             "select; when (dtype='BAD') y=&value; otherwise; end",
         ] {
             let text = format!("{read} {part}; run;");
@@ -741,8 +740,9 @@ mod tests {
             let text = format!("data adxx; {part}; run;");
             assert_eq!(rules(&specs, &text, None), [expected], "{text}");
         }
+        // A LABEL statement that holds macro code is skipped as a whole.
         let text = "data adxx; label %prefix()studyid='Temp' dtype='Bad'; run;";
-        assert_eq!(messages(&specs, text), ["The label of DTYPE in ADXX is \"Type\""]);
+        assert_eq!(rules(&specs, text, None), [""; 0]);
     }
 
     #[test]
@@ -755,16 +755,13 @@ mod tests {
             "if dtype='BAD' then output &ds",
             "if x then y=1; else if dtype='BAD' then &action",
             "if dtype='BAD' then y&n=1",
+            "if dtype='BAD' then y=&value",
+            "if dtype='BAD' then y{&i}=1",
         ] {
             let text = format!("data a; set adam.adxx; {part}; run;");
             assert_eq!(rules(&specs, &text, None), [""; 0], "{text}");
         }
-        for part in [
-            "if dtype='BAD' then y=&value",
-            "if dtype='BAD' then y{&i}=1",
-            "if dtype='BAD' then z=1 & x",
-            "if dtype='BAD' then output",
-        ] {
+        for part in ["if dtype='BAD' then z=1 & x", "if dtype='BAD' then output"] {
             let text = format!("data a; set adam.adxx; {part}; run;");
             assert_eq!(rules(&specs, &text, None), ["SAS041"], "{text}");
         }

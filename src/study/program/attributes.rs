@@ -1,6 +1,6 @@
 //! The LABEL, LENGTH, FORMAT and ATTRIB statements of a DATA step.
 
-use super::{Attribute, Value, attached, identifier, is, literal};
+use super::{Attribute, Value, identifier, is, literal};
 use crate::diagnostics::semantic::lex::Token;
 
 fn attribute(variable: &Token, value: Value, start: usize, end: usize) -> Attribute {
@@ -9,10 +9,9 @@ fn attribute(variable: &Token, value: Value, start: usize, end: usize) -> Attrib
 
 pub(super) fn label_statement(tokens: &[&Token]) -> Vec<Attribute> {
     let mut found = Vec::new();
-    for (at, window) in tokens.windows(3).enumerate() {
+    for window in tokens.windows(3) {
         if window[1].text == "="
             && identifier(&window[0].text)
-            && !attached(tokens, at)
             && let Some(label) = literal(window[2])
         {
             found.push(attribute(window[0], Value::Label(label), window[2].start, window[2].end));
@@ -142,5 +141,12 @@ mod tests {
             assert_eq!(attributes(attached), 0, "{attached}");
             assert_eq!(attributes(plain), 1, "{plain}");
         }
+    }
+
+    #[test]
+    fn skips_a_label_statement_that_holds_macro_code() {
+        let attributes = |part: &str| read(&format!("data adxx; {part}; run;")).steps[0].attributes.len();
+        assert_eq!(attributes("label studyid=\"Temp\" &more_labels"), 0);
+        assert_eq!(attributes("%prefix()label studyid='Temp'"), 1);
     }
 }

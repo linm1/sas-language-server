@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use super::macro_code::{after_name, attached, skipped_clauses};
+use super::macro_code::{after_name, attached, holds_macro_code, skipped_clauses};
 use super::{Column, Name, Parser, Read, Table, after_group, closing, identifier, is, quoted};
 use crate::diagnostics::semantic::lex::Token;
 
@@ -54,6 +54,22 @@ impl Aliases {
 struct Block<'a> {
     parent: Option<usize>,
     tokens: Vec<&'a Token>,
+}
+
+/// Returns the index after the parts that start at `at` and are written without white space, with the arguments of
+/// their macro calls. The second value is true when a part outside those arguments is no macro code.
+fn glued_name(tokens: &[&Token], mut at: usize) -> (usize, bool) {
+    let mut named = false;
+    loop {
+        named |= !tokens[at].text.starts_with(['&', '%']);
+        at = after_group(tokens, at + 1);
+        let joined = tokens.get(at).is_some_and(|next| {
+            next.start == tokens[at - 1].end && (identifier(&next.text) || next.text.starts_with(['&', '%']))
+        });
+        if !joined {
+            return (at, named);
+        }
+    }
 }
 
 /// Splits a statement into its queries. A subquery leaves its parentheses in the outer query.
@@ -167,15 +183,26 @@ impl Parser {
                 }
                 let explicit = is(tokens.get(at), "as");
                 at += usize::from(explicit);
-                let alias =
-                    tokens.get(at).filter(|token| identifier(&token.text) && !NOT_ALIAS.contains(&token.text.as_str()));
-                match (alias, &table) {
-                    (Some(alias), _) => {
-                        aliases.bind(&alias.text, table.clone());
-                        at += 1;
+                let word = tokens.get(at).filter(|token| !NOT_ALIAS.contains(&token.text.as_str()));
+                let by_macro = word
+                    .is_some_and(|word| holds_macro_code(&[word]) || identifier(&word.text) && attached(tokens, at));
+                if by_macro {
+                    // The alias is unknown. Without AS, macro code that stands alone can also be a clause, so the member
+                    // still names the table.
+                    let (next, named) = glued_name(tokens, at);
+                    if let Some(found) = table.as_ref().filter(|_| !explicit && !named) {
+                        aliases.bind(&found.member, table.clone());
                     }
-                    (None, Some(found)) => aliases.bind(&found.member, table.clone()),
-                    (None, None) => {}
+                    at = next;
+                } else {
+                    match (word.filter(|word| identifier(&word.text)), &table) {
+                        (Some(alias), _) => {
+                            aliases.bind(&alias.text, table.clone());
+                            at += 1;
+                        }
+                        (None, Some(found)) => aliases.bind(&found.member, table.clone()),
+                        (None, None) => {}
+                    }
                 }
                 if !(from && is(tokens.get(at), ",")) {
                     break;
@@ -220,7 +247,7 @@ impl Parser {
         for index in select + 1..end {
             let starts = matches!(tokens[index - 1].text.as_str(), "select" | "distinct" | "unique" | ",");
             let ends = tokens.get(index + 3).is_none_or(|token| {
-                matches!(token.text.as_str(), "," | "format" | "from" | "informat" | "label" | "length")
+                matches!(token.text.as_str(), "," | "format" | "from" | "informat" | "into" | "label" | "length")
             });
             if starts
                 && ends
@@ -292,6 +319,42 @@ mod tests {
         }
         let known = "%let lib=clin; proc sql; select * from &lib..dm(keep=typo); quit;";
         assert_eq!(checked(known), ["typo"]);
+    }
+
+    /// Returns the `libref.member.column` names that the rules check in a query.
+    fn columns(query: &str) -> Vec<String> {
+        let program = read(&format!("proc sql; {query}; quit;"));
+        let name = |c: super::Column| format!("{}.{}.{}", c.table.libref, c.table.member, c.name.text);
+        program.columns.into_iter().map(name).collect()
+    }
+
+    #[test]
+    fn leaves_an_alias_that_macro_code_writes_or_completes_unknown() {
+        for alias in ["as a%str(_source)", "a%str(_source)", "as %prefix()a", "%prefix()a", "as a&n", "a&n"] {
+            let query = format!("select a.bad from clin.dm {alias}, work.scratch as a");
+            assert_eq!(columns(&query), ["work.scratch.bad"], "{query}");
+        }
+        for alias in ["as &alias", "&alias", "as %name()"] {
+            let query = format!("select dm.bad from clin.dm {alias}, work.dm");
+            let expected: &[&str] = if alias.starts_with("as") { &["work.dm.bad"] } else { &[] };
+            assert_eq!(columns(&query), expected, "{query}");
+        }
+        assert_eq!(columns("select dm.bad from clin.dm &clause"), ["clin.dm.bad"]);
+    }
+
+    #[test]
+    fn takes_double_quoted_macro_code_as_macro_code() {
+        assert_eq!(columns("select a.bad, \"&extra\" as flag from clin.dm a"), [""; 0]);
+        assert_eq!(columns("select a.bad, \"%extra\" as flag from clin.dm a"), [""; 0]);
+        assert_eq!(columns("select a.bad, '&extra' as flag from clin.dm a"), ["clin.dm.bad"]);
+    }
+
+    #[test]
+    fn ends_a_select_item_at_into() {
+        for item in ["'BAD' as paramcd", "1, a.paramcd='BAD'"] {
+            let program = read(&format!("proc sql; select {item} into :code from clin.dm a; quit;"));
+            assert_eq!(program.constants.len(), 1, "{item}");
+        }
     }
 
     #[test]

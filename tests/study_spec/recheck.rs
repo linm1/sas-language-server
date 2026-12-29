@@ -128,6 +128,51 @@ quit;",
 }
 
 #[test]
+fn sql_alias_with_attached_macro_code_does_not_bind_the_plain_alias() {
+    validate(
+        "recheck-sql-alias-macro",
+        "proc sql;
+select a.bad from clin.dm as a%str(_source), work.scratch as a;
+quit;",
+        &[],
+    );
+}
+
+#[test]
+fn sql_double_quoted_macro_code_skips_column_check_in_select_list() {
+    validate(
+        "recheck-sql-double-quoted-macro",
+        r#"proc sql;
+select a.bad, "&extra" as flag from clin.dm a;
+select a.bad, "%upcase(flag)" as flag from clin.dm a;
+quit;"#,
+        &[],
+    );
+}
+
+#[test]
+fn sql_single_quoted_ampersand_keeps_column_check_in_select_list() {
+    validate(
+        "recheck-sql-single-quoted-ampersand",
+        "proc sql;
+select a.bad, '&x' as flag from clin.dm a;
+quit;",
+        &[("SAS040", 2, 10, &["DM", "BAD"])],
+    );
+}
+
+#[test]
+fn sql_select_into_checks_codelist_at_opening_quote() {
+    validate(
+        "recheck-sql-select-into",
+        "proc sql;
+select 'BAD' as paramcd into :code from clin.dm;
+quit;",
+        &[("SAS041", 2, 8, &["PARAMCD"])],
+    );
+}
+
+#[test]
 fn sql_create_table_with_macro_prefix_skips_target_name_as_column() {
     validate(
         "recheck-create-table-macro",
@@ -139,7 +184,7 @@ quit;",
 }
 
 #[test]
-fn if_then_macro_action_skips_codelist_check_but_assignment_keeps_it() {
+fn if_then_action_with_macro_code_skips_codelist_check() {
     validate(
         "recheck-if-then",
         "data adxx;
@@ -147,7 +192,18 @@ if paramcd='BAD' then &action;
 if paramcd='BAD' then %action();
 if paramcd='BAD' then y=&value;
 run;",
-        &[("SAS041", 4, 12, &["PARAMCD"])],
+        &[],
+    );
+}
+
+#[test]
+fn label_statement_with_macro_code_skips_attribute_check() {
+    validate(
+        "recheck-label-macro",
+        r#"data adxx;
+label studyid="Temp" &more_labels;
+run;"#,
+        &[],
     );
 }
 
