@@ -22,6 +22,7 @@ struct Target<'a> {
     dataset: &'a Dataset,
     keep: Option<&'a Keep>,
     rename: &'a [(String, String)],
+    rename_unknown: bool,
 }
 
 struct Check<'a> {
@@ -171,7 +172,8 @@ impl<'a> Check<'a> {
                         None => specs.dataset(&output.table.member)?.0,
                     };
                     let keep = output.options.keep.as_ref();
-                    Some(Target { dataset, keep, rename: &output.options.rename })
+                    let rename_unknown = output.options.rename_unknown;
+                    Some(Target { dataset, keep, rename: &output.options.rename, rename_unknown })
                 })
                 .collect()
         };
@@ -188,7 +190,8 @@ impl<'a> Check<'a> {
             let Some(step) = program.steps.iter().rev().find(|step| step.writes) else { return Vec::new() };
             let keep = step.outputs.first().and_then(|output| output.options.keep.as_ref());
             let rename = step.outputs.first().map_or(&[][..], |output| &output.options.rename[..]);
-            return vec![(step, vec![Target { dataset, keep, rename }])];
+            let rename_unknown = step.outputs.first().is_some_and(|output| output.options.rename_unknown);
+            return vec![(step, vec![Target { dataset, keep, rename, rename_unknown }])];
         }
         steps
             .into_iter()
@@ -203,7 +206,9 @@ impl<'a> Check<'a> {
     }
 
     fn data_steps(&mut self, program: &Program, target: Option<&str>) {
-        for (step, targets) in self.targets(program, target) {
+        for (step, mut targets) in self.targets(program, target) {
+            // SAS042 to SAS044 need the names that an output writes.
+            targets.retain(|target| !step.rename_unknown && !target.rename_unknown);
             if targets.is_empty() {
                 continue;
             }
@@ -663,6 +668,86 @@ mod tests {
         ] {
             let text = format!("proc sql; select a.dtype from adam.adxx a {clause}; quit;");
             assert_eq!(rules(&specs, &text, None), ["SAS041"], "{text}");
+        }
+    }
+
+    #[test]
+    fn leaves_an_output_alone_when_rename_hides_its_names() {
+        let specs = typed(&[["ADXX", "STUDYID", "text", "8", ""], ["ADXX", "PARAMCD", "text", "8", ""]]);
+        for text in [
+            "data adxx; rename &old=studyid; keep tmp_id paramcd; run;",
+            "data adxx(keep=tmp_id paramcd rename=(&old=studyid)); run;",
+            "data adxx; length studyid $2; rename studyid=&new; run;",
+            "data adxx; rename a1-a2=b1-b2; keep a1 a2; run;",
+            "data adxx(rename=(a1--a2=b1--b2)); keep a1; run;",
+            "data adxx(rename=(%renames)); keep a1; length studyid $2; run;",
+            "data adxx; rename a:=b:; keep a1; run;",
+        ] {
+            assert_eq!(rules(&specs, text, None), [""; 0], "{text}");
+        }
+        for text in [
+            "data &out(rename=(&old=studyid)); length studyid $2; run;",
+            "data %out(rename=(&old=studyid)); length studyid $2; run;",
+            "data &out(rename=&renames); length studyid $2; run;",
+            "data &out(rename=%renames()); length studyid $2; run;",
+        ] {
+            assert_eq!(rules(&specs, text, Some("adxx")), [""; 0], "{text}");
+        }
+        // The other output of the step keeps its names.
+        let specs = typed(&[["ADXX", "ID", "integer", "8", ""], ["ADYY", "ID", "integer", "8", ""]]);
+        let text = "data adxx(rename=(&old=id)) adyy; keep id other; run;";
+        assert_eq!(messages(&specs, text), ["ADYY has no variable OTHER"]);
+        // A RENAME= of an input leaves the names of the output known.
+        let text = "data adxx; set work.x(rename=(&old=id)); keep id other; run;";
+        assert_eq!(messages(&specs, text), ["ADXX has no variable OTHER"]);
+    }
+
+    #[test]
+    fn skips_the_condition_of_an_action_that_macro_code_writes() {
+        let specs = specs(&[["ADXX", "DTYPE", "", "DT", "", ""]], &[]);
+        for part in [
+            "if dtype='BAD' then &action",
+            "if dtype='BAD' then %action()",
+            "if dtype='BAD' then %action",
+            "if dtype='BAD' then output &ds",
+            "if x then y=1; else if dtype='BAD' then &action",
+            "if dtype='BAD' then y&n=1",
+        ] {
+            let text = format!("data a; set adam.adxx; {part}; run;");
+            assert_eq!(rules(&specs, &text, None), [""; 0], "{text}");
+        }
+        for part in [
+            "if dtype='BAD' then y=&value",
+            "if dtype='BAD' then y{&i}=1",
+            "if dtype='BAD' then z=1 & x",
+            "if dtype='BAD' then output",
+        ] {
+            let text = format!("data a; set adam.adxx; {part}; run;");
+            assert_eq!(rules(&specs, &text, None), ["SAS041"], "{text}");
+        }
+    }
+
+    #[test]
+    fn checks_the_comparison_of_a_where_also_statement() {
+        let specs = specs(&[["ADXX", "DTYPE", "", "DT", "", ""]], &[]);
+        for text in [
+            "data a; set adam.adxx; where also dtype='BAD'; run;",
+            "proc print data=adam.adxx; where also dtype='BAD'; run;",
+        ] {
+            assert_eq!(rules(&specs, text, None), ["SAS041"], "{text}");
+        }
+    }
+
+    #[test]
+    fn checks_a_comparison_right_before_a_set_operator() {
+        let specs = specs(&[["ADXX", "DTYPE", "", "DT", "", ""]], &[]);
+        for operator in ["intersect", "union", "except", "outer union"] {
+            for condition in ["a.dtype='BAD'", "a.dtype in ('BAD')"] {
+                let text = format!(
+                    "proc sql; select * from adam.adxx a where {condition} {operator} select * from adam.adxx; quit;"
+                );
+                assert_eq!(rules(&specs, &text, None), ["SAS041"], "{text}");
+            }
         }
     }
 }

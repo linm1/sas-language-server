@@ -1,6 +1,7 @@
 //! The queries of PROC SQL, their table aliases, their `alias.column` names and the constants of their select lists.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use super::macro_code::{after_name, attached, skipped_clauses};
 use super::{Column, Name, Parser, Read, Table, after_group, closing, identifier, is, quoted};
@@ -100,27 +101,39 @@ impl Parser {
         self.comparisons(tokens);
         let mut blocks = Vec::new();
         query_blocks(tokens, None, &mut blocks);
+        let first_read = self.program.reads.len();
         let mut aliases: Vec<Aliases> = Vec::new();
         for block in &blocks {
             let bound = self.tables_of_query(&block.tokens);
             aliases.push(bound);
         }
-        // The name that a statement creates or inserts into is a table and no `alias.column`.
-        if (creates_table || starts("create", "view") || starts("insert", "into"))
-            && let Some(token) = tokens.get(2)
-            && let Some(first) = aliases.first_mut()
-        {
-            first.places.push(token.start);
+        // The name that a statement creates or inserts into is a table and no `alias.column`. Macro calls can stand
+        // before it.
+        if creates_table || starts("create", "view") || starts("insert", "into") {
+            let mut at = 2;
+            while tokens.get(at).is_some_and(|token| token.text.starts_with('%')) {
+                at = after_group(tokens, at + 1);
+            }
+            if let (Some(token), Some(first)) = (tokens.get(at), aliases.first_mut()) {
+                first.places.push(token.start);
+            }
         }
         for (index, block) in blocks.iter().enumerate() {
             self.columns(index, block, &blocks, &aliases);
             self.selected_constants(&block.tokens);
         }
-        let skipped = skipped_clauses(tokens);
-        if !skipped.is_empty() {
-            let kept = |byte: usize| !skipped.iter().any(|clause| clause.contains(&byte));
-            self.program.columns.retain(|column| kept(column.name.start));
-            self.program.constants.retain(|constant| kept(constant.start));
+        let table_names: Vec<usize> = aliases.iter().flat_map(|query| query.places.iter().copied()).collect();
+        self.leave_out(&skipped_clauses(tokens, &table_names), first_read);
+    }
+
+    /// Removes the columns, constants and option variables that are at the bytes of a skipped clause. `first_read` is
+    /// the index of the first read of the statement.
+    fn leave_out(&mut self, skipped: &[Range<usize>], first_read: usize) {
+        let kept = |byte: usize| !skipped.iter().any(|clause| clause.contains(&byte));
+        self.program.columns.retain(|column| kept(column.name.start));
+        self.program.constants.retain(|constant| kept(constant.start));
+        for read in &mut self.program.reads[first_read..] {
+            read.options.variables.retain(|name| kept(name.start));
         }
     }
 
@@ -180,6 +193,7 @@ impl Parser {
             if !identifier(alias)
                 || !identifier(column)
                 || aliases[index].places.contains(&token.start)
+                || attached(&block.tokens, place)
                 || is(block.tokens.get(place + 1), "(")
             {
                 continue;
@@ -223,6 +237,62 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::super::read;
+
+    /// Returns the column names, constants and data set option variables that the rules check in a program.
+    fn checked(text: &str) -> Vec<String> {
+        let program = read(text);
+        let columns = program.columns.into_iter().map(|column| column.name.text);
+        let constants = program.constants.into_iter().map(|constant| constant.value);
+        let variables = program.reads.into_iter().flat_map(|read| read.options.variables).map(|name| name.text);
+        columns.chain(constants).chain(variables).collect()
+    }
+
+    #[test]
+    fn skips_each_clause_that_holds_macro_code() {
+        for query in [
+            "select case when a.paramcd='BAD' and &cond then 'Y' end as flag from clin.dm as a",
+            "select case when &neg (a.paramcd='BAD') then 'Y' end as flag from clin.dm as a",
+            "select a.typo, &extra from clin.dm a",
+            "select * from clin.dm a order by a.typo, &ord.",
+            "select * from clin.dm a group by a.typo, &grp",
+            "select * from clin.dm a where a.x in (select b.typo from clin.dm b) and &p",
+            "select * from clin.dm(keep=typo), &lib..x",
+            "select * from clin.dm(where=(x='BAD')) a, &extra",
+        ] {
+            assert_eq!(checked(&format!("proc sql; {query}; quit;")), [""; 0], "{query}");
+        }
+    }
+
+    #[test]
+    fn skips_the_names_that_a_macro_call_is_attached_to() {
+        for query in [
+            "select dm.bad%suffix from clin.dm",
+            "select %prefix()dm.bad from clin.dm",
+            "create table %prefix()dm.adxx as select * from clin.adxx dm",
+            "create table %prefix() dm.adxx as select * from clin.adxx dm",
+            "insert into %prefix()dm.adxx select * from clin.adxx dm",
+            "update clin.dm a set a.typo%suffix=1",
+            "update clin.dm a set %prefix()a.typo=1",
+        ] {
+            assert_eq!(checked(&format!("proc sql; {query}; quit;")), [""; 0], "{query}");
+        }
+    }
+
+    #[test]
+    fn checks_the_clauses_beside_those_that_hold_macro_code() {
+        for (query, expected) in [
+            ("select a.typo from clin.dm a order by &ord", vec!["typo"]),
+            ("select &x, a.gone from clin.dm a where a.dtype='BAD'", vec!["dtype", "BAD"]),
+            ("select a.typo from clin.dm a, &lib..x", vec!["typo"]),
+            ("select * from (select b.typo from clin.dm b where b.x=&p) s", vec!["typo"]),
+            ("select * from clin.dm a where &p union select b.typo from clin.dm b", vec!["typo"]),
+            ("select * from clin.dm a join clin.dm(keep=k) b on a.x=&p join &lib..c on a.typo=1", vec!["typo"]),
+        ] {
+            assert_eq!(checked(&format!("proc sql; {query}; quit;")), expected, "{query}");
+        }
+        let known = "%let lib=clin; proc sql; select * from &lib..dm(keep=typo); quit;";
+        assert_eq!(checked(known), ["typo"]);
+    }
 
     #[test]
     fn takes_a_constant_after_unique_as_after_distinct() {

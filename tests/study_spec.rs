@@ -7,6 +7,8 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use serde_json::{Value, json};
 
+#[path = "study_spec/recheck.rs"]
+mod recheck;
 #[path = "study_spec/review_a.rs"]
 mod review_a;
 #[path = "study_spec/review_b.rs"]

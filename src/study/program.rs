@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use crate::diagnostics::semantic::lex::{self, Token};
 use attributes::{attrib_statement, format_statement, label_statement, length_statement};
-use macro_code::{attached, holds_macro_code};
+use macro_code::{attached, can_write_delete, generates, holds_macro_code, sas_code};
 
 /// A variable name with its bytes.
 #[derive(Clone, Debug)]
@@ -50,6 +50,8 @@ pub struct Options {
     pub keep: Option<Keep>,
     /// The old and new names of `RENAME=`.
     pub rename: Vec<(String, String)>,
+    /// True when `RENAME=` holds macro code or a name list, so the text does not show the new names.
+    pub rename_unknown: bool,
 }
 
 /// A data set that the program reads.
@@ -87,6 +89,9 @@ pub struct DataStep {
     pub outputs: Vec<Output>,
     pub keeps: Vec<Keep>,
     pub rename: Vec<(String, String)>,
+    /// True when a RENAME statement holds macro code or a name list, or when a `RENAME=` of a DATA statement without a
+    /// known output does.
+    pub rename_unknown: bool,
     pub attributes: Vec<Attribute>,
     /// True when a macro call, `%IF`, `%DO` or `%INCLUDE` can write statements of the step that the text does not show.
     pub generated: bool,
@@ -151,13 +156,34 @@ const WHERE_WORDS: [&str; 18] = [
 ];
 
 /// The tokens before which a compared operand can start.
-const BEFORE: [&str; 15] =
-    ["(", ",", "&", "|", "!", "and", "else", "having", "if", "not", "on", "or", "then", "until", "when"];
+const BEFORE: [&str; 16] =
+    ["(", ",", "&", "|", "!", "also", "and", "else", "having", "if", "not", "on", "or", "then", "until", "when"];
 
 /// The tokens after which a compared operand has ended.
-const AFTER: [&str; 21] = [
-    ")", ",", "&", "|", "!", "and", "cross", "else", "end", "except", "from", "full", "group", "having", "inner",
-    "left", "natural", "or", "order", "right", "then",
+const AFTER: [&str; 23] = [
+    ")",
+    ",",
+    "&",
+    "|",
+    "!",
+    "and",
+    "cross",
+    "else",
+    "end",
+    "except",
+    "from",
+    "full",
+    "group",
+    "having",
+    "inner",
+    "intersect",
+    "left",
+    "natural",
+    "or",
+    "order",
+    "outer",
+    "right",
+    "then",
 ];
 
 pub fn identifier(text: &str) -> bool {
@@ -183,6 +209,21 @@ fn name_list(tokens: &[&Token]) -> bool {
     tokens
         .iter()
         .any(|token| matches!(token.text.as_str(), "-" | ":" | "_all_" | "_char_" | "_character_" | "_numeric_"))
+}
+
+/// Returns true when the names of a RENAME hold macro code or a name list.
+fn hides_names(tokens: &[&Token]) -> bool {
+    dynamic(tokens) || name_list(tokens)
+}
+
+/// Returns true when a `RENAME=` option of a statement hides its names. A value without parentheses hides them.
+fn hides_renames(tokens: &[&Token]) -> bool {
+    tokens.iter().enumerate().any(|(index, token)| {
+        let value = index + 2;
+        token.text == "rename"
+            && is(tokens.get(index + 1), "=")
+            && (!is(tokens.get(value), "(") || hides_names(&tokens[value..after_group(tokens, value)]))
+    })
 }
 
 /// Returns the value of a quoted constant without a suffix, or none when it holds macro code.
@@ -245,47 +286,6 @@ fn lets(statements: &[Vec<Token>]) -> HashMap<String, String> {
         }
     }
     found.into_iter().filter_map(|(name, value)| Some((name, value?))).collect()
-}
-
-/// The macro statements that write no SAS statement.
-const SILENT_MACRO_STATEMENTS: [&str; 14] = [
-    "%abort", "%copy", "%display", "%global", "%goto", "%input", "%let", "%local", "%put", "%return", "%symdel",
-    "%syscall", "%syslput", "%sysrput",
-];
-
-/// Returns true when a statement starts with macro code that can write SAS statements.
-fn generates(statement: &[&Token]) -> bool {
-    statement.first().is_some_and(|first| {
-        let word = first.text.as_str();
-        word.starts_with('%') && !word.ends_with(':') && !SILENT_MACRO_STATEMENTS.contains(&word)
-    })
-}
-
-/// Returns a statement without the macro code before its SAS code, and true when the statement starts or ends a macro
-/// definition.
-fn sas_code<'a>(mut tokens: &'a [&'a Token]) -> (&'a [&'a Token], bool) {
-    loop {
-        let Some(first) = tokens.first() else { return (tokens, false) };
-        let rest = &tokens[1..];
-        tokens = match first.text.as_str() {
-            "%macro" | "%mend" => return (&[], true),
-            "%then" | "%else" => rest,
-            "%if" => {
-                let then = rest.iter().position(|token| token.text == "%then");
-                then.map_or(&[][..], |then| &rest[then + 1..])
-            }
-            "%abort" | "%copy" | "%display" | "%do" | "%end" | "%global" | "%goto" | "%inc" | "%include" | "%input"
-            | "%let" | "%local" | "%put" | "%return" | "%symdel" | "%syscall" | "%sysexec" | "%syslput"
-            | "%sysrput" | "%window" => &[],
-            word if word.starts_with('%') => {
-                let rest = &rest[after_group(rest, 0)..];
-                if is(rest.first(), ":") { &rest[1..] } else { rest }
-            }
-            // A statement label.
-            word if identifier(word) && is(rest.first(), ":") => &rest[1..],
-            _ => return (tokens, false),
-        };
-    }
 }
 
 struct Parser {
@@ -352,7 +352,8 @@ impl Parser {
                         options.keep = Some(Keep { start: keyword.start, end: keyword.end, names, open });
                     }
                 }
-                "rename" if !dynamic(value) && !name_list(value) => {
+                "rename" if hides_names(value) => options.rename_unknown = true,
+                "rename" => {
                     for (index, token) in value.iter().enumerate() {
                         if identifier(&token.text)
                             && is(value.get(index + 1), "=")
@@ -491,9 +492,11 @@ impl Parser {
 
     fn data_statement(&mut self, tokens: &[&Token]) {
         let outputs = self.data_sets(tokens, 1);
-        let outputs = outputs.into_iter().map(|(table, options)| Output { table, options }).collect();
+        let outputs: Vec<Output> = outputs.into_iter().map(|(table, options)| Output { table, options }).collect();
         let writes = tokens.get(1).is_some_and(|token| !token.text.eq_ignore_ascii_case("_null_") && token.text != "/");
-        self.program.steps.push(DataStep { outputs, writes, ..DataStep::default() });
+        // The options of a data set that only macro code names are not kept with an output.
+        let rename_unknown = outputs.is_empty() && hides_renames(tokens);
+        self.program.steps.push(DataStep { outputs, writes, rename_unknown, ..DataStep::default() });
     }
 
     /// Reads a statement of a DATA step.
@@ -522,7 +525,12 @@ impl Parser {
                     step.keeps.push(keep);
                 }
             }
-            "rename" if !dynamic(tokens) && !name_list(tokens) => {
+            "rename" if hides_names(tokens) => {
+                if let Some(step) = self.program.steps.last_mut() {
+                    step.rename_unknown = true;
+                }
+            }
+            "rename" => {
                 for (index, token) in tokens.iter().enumerate() {
                     if is(tokens.get(index + 1), "=")
                         && let Some(new) = tokens.get(index + 2)
@@ -538,8 +546,9 @@ impl Parser {
             "attrib" if !dynamic(tokens) && !name_list(tokens) => self.attributes(attrib_statement(tokens)),
             "if" => {
                 let then = tokens.iter().position(|token| token.text == "then");
+                let action = then.map_or(&[][..], |then| &tokens[then + 1..]);
                 // The condition of `then delete` selects records to remove.
-                if !matches!(then.map(|then| &tokens[then + 1..]), Some([action]) if action.text == "delete") {
+                if !matches!(action, [only] if only.text == "delete") && !can_write_delete(action) {
                     self.condition(&tokens[..then.unwrap_or(tokens.len())]);
                 }
                 if let Some(then) = then {
