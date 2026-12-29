@@ -1,6 +1,6 @@
 //! The LABEL, LENGTH, FORMAT and ATTRIB statements of a DATA step.
 
-use super::{Attribute, Value, identifier, is, literal};
+use super::{Attribute, Value, attached, identifier, is, literal};
 use crate::diagnostics::semantic::lex::Token;
 
 fn attribute(variable: &Token, value: Value, start: usize, end: usize) -> Attribute {
@@ -9,9 +9,10 @@ fn attribute(variable: &Token, value: Value, start: usize, end: usize) -> Attrib
 
 pub(super) fn label_statement(tokens: &[&Token]) -> Vec<Attribute> {
     let mut found = Vec::new();
-    for window in tokens.windows(3) {
+    for (at, window) in tokens.windows(3).enumerate() {
         if window[1].text == "="
             && identifier(&window[0].text)
+            && !attached(tokens, at)
             && let Some(label) = literal(window[2])
         {
             found.push(attribute(window[0], Value::Label(label), window[2].start, window[2].end));
@@ -122,4 +123,24 @@ pub(super) fn attrib_statement(tokens: &[&Token]) -> Vec<Attribute> {
         at = sized.next;
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::read;
+
+    #[test]
+    fn gives_no_attribute_to_a_name_that_a_macro_call_is_attached_to() {
+        for (attached, plain) in [
+            ("label %prefix()studyid='Temp'", "label studyid='Temp'"),
+            ("label studyid%sfx='Temp'", "label studyid='Temp'"),
+            ("length %prefix()studyid $2", "length studyid $2"),
+            ("format studyid%sfx date9.", "format studyid date9."),
+            ("attrib %prefix()studyid label='Temp'", "attrib studyid label='Temp'"),
+        ] {
+            let attributes = |part: &str| read(&format!("data adxx; {part}; run;")).steps[0].attributes.len();
+            assert_eq!(attributes(attached), 0, "{attached}");
+            assert_eq!(attributes(plain), 1, "{plain}");
+        }
+    }
 }

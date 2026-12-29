@@ -89,9 +89,11 @@ pub struct DataStep {
     pub outputs: Vec<Output>,
     pub keeps: Vec<Keep>,
     pub rename: Vec<(String, String)>,
-    /// True when a RENAME statement holds macro code or a name list, or when a `RENAME=` of a DATA statement without a
-    /// known output does.
+    /// True when a RENAME statement holds macro code or a name list.
     pub rename_unknown: bool,
+    /// True when a `RENAME=` of the DATA statement hides its names and is of no output, because only macro code names
+    /// its data set.
+    pub unnamed_rename_unknown: bool,
     pub attributes: Vec<Attribute>,
     /// True when a macro call, `%IF`, `%DO` or `%INCLUDE` can write statements of the step that the text does not show.
     pub generated: bool,
@@ -216,14 +218,16 @@ fn hides_names(tokens: &[&Token]) -> bool {
     dynamic(tokens) || name_list(tokens)
 }
 
-/// Returns true when a `RENAME=` option of a statement hides its names. A value without parentheses hides them.
-fn hides_renames(tokens: &[&Token]) -> bool {
-    tokens.iter().enumerate().any(|(index, token)| {
+/// Returns the number of `RENAME=` options of a statement that hide their names. A value without parentheses hides
+/// them.
+fn hidden_renames(tokens: &[&Token]) -> usize {
+    let hidden = |&(index, token): &(usize, &&Token)| {
         let value = index + 2;
         token.text == "rename"
             && is(tokens.get(index + 1), "=")
             && (!is(tokens.get(value), "(") || hides_names(&tokens[value..after_group(tokens, value)]))
-    })
+    };
+    tokens.iter().enumerate().filter(hidden).count()
 }
 
 /// Returns the value of a quoted constant without a suffix, or none when it holds macro code.
@@ -495,8 +499,9 @@ impl Parser {
         let outputs: Vec<Output> = outputs.into_iter().map(|(table, options)| Output { table, options }).collect();
         let writes = tokens.get(1).is_some_and(|token| !token.text.eq_ignore_ascii_case("_null_") && token.text != "/");
         // The options of a data set that only macro code names are not kept with an output.
-        let rename_unknown = outputs.is_empty() && hides_renames(tokens);
-        self.program.steps.push(DataStep { outputs, writes, rename_unknown, ..DataStep::default() });
+        let owned = outputs.iter().filter(|output| output.options.rename_unknown).count();
+        let unnamed_rename_unknown = hidden_renames(tokens) > owned;
+        self.program.steps.push(DataStep { outputs, writes, unnamed_rename_unknown, ..DataStep::default() });
     }
 
     /// Reads a statement of a DATA step.
@@ -666,6 +671,10 @@ pub fn read(text: &str) -> Program {
             "quit" => mode = Mode::Open,
             "run" if !matches!(mode, Mode::Sql) => mode = Mode::Open,
             _ => match mode {
+                // The variable of this assignment is only a part of a name, so only its value is read.
+                Mode::Data if is(tokens.get(1), "=") && attached(&statement, statement.len() - tokens.len()) => {
+                    parser.condition(&tokens[2..]);
+                }
                 Mode::Data => parser.step_statement(tokens),
                 Mode::Sql => parser.sql_statement(tokens),
                 Mode::Proc => parser.proc_statement(&procedure, tokens),

@@ -190,7 +190,9 @@ impl<'a> Check<'a> {
             let Some(step) = program.steps.iter().rev().find(|step| step.writes) else { return Vec::new() };
             let keep = step.outputs.first().and_then(|output| output.options.keep.as_ref());
             let rename = step.outputs.first().map_or(&[][..], |output| &output.options.rename[..]);
-            let rename_unknown = step.outputs.first().is_some_and(|output| output.options.rename_unknown);
+            // A RENAME= of a data set that only macro code names can be that of the output that stands for it.
+            let rename_unknown =
+                step.unnamed_rename_unknown || step.outputs.first().is_some_and(|output| output.options.rename_unknown);
             return vec![(step, vec![Target { dataset, keep, rename, rename_unknown }])];
         }
         steps
@@ -690,8 +692,20 @@ mod tests {
             "data %out(rename=(&old=studyid)); length studyid $2; run;",
             "data &out(rename=&renames); length studyid $2; run;",
             "data &out(rename=%renames()); length studyid $2; run;",
+            // The first output with a name stands for the target.
+            "data &out(rename=(&old=studyid)) work.rest; length studyid $2; run;",
+            "data %out(rename=(&old=studyid)) work.rest; length studyid $2; run;",
         ] {
             assert_eq!(rules(&specs, text, Some("adxx")), [""; 0], "{text}");
+        }
+        for (data, target) in [
+            ("data &out work.rest", Some("adxx")),
+            ("data &out(rename=(a=b)) work.rest", Some("adxx")),
+            ("data &out(rename=(&old=studyid)) adxx", Some("adxx")),
+            ("data &out(rename=(&old=studyid)) adxx", None),
+        ] {
+            let text = format!("{data}; length studyid $2; run;");
+            assert_eq!(rules(&specs, &text, target), ["SAS044"], "{text}");
         }
         // The other output of the step keeps its names.
         let specs = typed(&[["ADXX", "ID", "integer", "8", ""], ["ADYY", "ID", "integer", "8", ""]]);
@@ -700,6 +714,35 @@ mod tests {
         // A RENAME= of an input leaves the names of the output known.
         let text = "data adxx; set work.x(rename=(&old=id)); keep id other; run;";
         assert_eq!(messages(&specs, text), ["ADXX has no variable OTHER"]);
+    }
+
+    #[test]
+    fn skips_a_name_of_a_data_step_that_a_macro_call_is_attached_to() {
+        let headers = ["Dataset Name", "Variable Name", "Variable Label", "Codelist"];
+        let rows = [["ADXX", "STUDYID", "Study", ""], ["ADXX", "DTYPE", "Type", "DT"]];
+        let specs = book(headers, &rows, &[]);
+        for part in [
+            "%prefix()dtype='BAD'",
+            "%if 1 %then %prefix()dtype='BAD'",
+            "label %prefix()studyid='Temp'",
+            "label studyid%sfx='Temp'",
+            "keep %prefix()other",
+            "attrib %prefix()studyid label='Temp'",
+            "rename %prefix()studyid=other; keep tmp_id",
+        ] {
+            let text = format!("data adxx; {part}; run;");
+            assert_eq!(rules(&specs, &text, None), [""; 0], "{text}");
+        }
+        for (part, expected) in [
+            ("%prep(x) dtype='BAD'", "SAS041"),
+            ("%prefix()flag = dtype='BAD'", "SAS041"),
+            ("%prefix()label studyid='Temp'", "SAS044"),
+        ] {
+            let text = format!("data adxx; {part}; run;");
+            assert_eq!(rules(&specs, &text, None), [expected], "{text}");
+        }
+        let text = "data adxx; label %prefix()studyid='Temp' dtype='Bad'; run;";
+        assert_eq!(messages(&specs, text), ["The label of DTYPE in ADXX is \"Type\""]);
     }
 
     #[test]
