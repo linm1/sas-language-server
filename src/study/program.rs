@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use crate::diagnostics::semantic::lex::{self, Token};
 use attributes::{attrib_statement, format_statement, label_statement, length_statement};
 use comparisons::literal;
-use macro_code::{attached, generates, holds_macro_code, is_call, sas_code};
+use macro_code::{after_name, attached, generates, holds_macro_code, is_call, sas_code};
 pub(super) use macro_code::{is_macro_code, starts_with_trigger};
 use renames::InputCondition;
 
@@ -212,6 +212,26 @@ fn hidden_renames(tokens: &[&Token]) -> usize {
     tokens.iter().enumerate().filter(hidden).count()
 }
 
+/// Returns true when a `RENAME=` hides its names after the token at `at`, in the parentheses of a data set name or of a
+/// macro call that stands for one. A macro call can have the options after its arguments.
+fn hides_names_after(tokens: &[&Token], at: usize) -> bool {
+    hidden_renames(&tokens[at..after_group(tokens, after_group(tokens, at + 1))]) > 0
+}
+
+/// Returns true when a `RENAME=` hides its names after a name at `at` that macro calls are attached to. The options
+/// can stand after the arguments of those calls.
+fn hides_names_after_attached(tokens: &[&Token], at: usize) -> bool {
+    hidden_renames(&tokens[at..after_group(tokens, after_name(tokens, at))]) > 0
+}
+
+/// Returns true when a `RENAME=` hides its names in a data set name at `at` that a macro call is, or is attached to,
+/// because the options of such a name are not read.
+fn hides_names_in_value(tokens: &[&Token], at: usize) -> bool {
+    let Some(value) = tokens.get(at) else { return false };
+    is_call(&value.text) && hides_names_after(tokens, at)
+        || attached(tokens, at) && hides_names_after_attached(tokens, at)
+}
+
 /// Returns the index of the parenthesis that closes the one at `open`, or the number of tokens.
 fn closing(tokens: &[&Token], open: usize) -> usize {
     let mut depth = 0usize;
@@ -275,6 +295,8 @@ struct Parser {
     new_names: Vec<String>,
     /// True when a `RENAME=` of an input of the current step does not show its new names.
     hides_names: bool,
+    /// True while the current step is a DATA step.
+    data_step: bool,
     /// The index of the first constant of the current step.
     first_constant: usize,
 }
@@ -380,6 +402,7 @@ impl Parser {
             let token = tokens[at];
             if is_call(&token.text) {
                 // A macro call can name the data set, and the parentheses after it can be its options.
+                self.hides_names |= input && hides_names_after(tokens, at);
                 at = after_group(tokens, after_group(tokens, at + 1));
                 continue;
             }
@@ -394,6 +417,7 @@ impl Parser {
     }
 
     fn data_statement(&mut self, tokens: &[&Token]) {
+        self.data_step = true;
         let outputs = self.data_sets(tokens, 1, false);
         let outputs: Vec<Output> = outputs.into_iter().map(|(table, options)| Output { table, options }).collect();
         let writes = tokens.get(1).is_some_and(|token| !token.text.eq_ignore_ascii_case("_null_") && token.text != "/");
@@ -511,6 +535,7 @@ impl Parser {
                 continue;
             }
             let table = self.table_at(tokens, index + 2);
+            self.hides_names |= read && hides_names_in_value(tokens, index + 2);
             // The names of a RENAME= count also when the text does not show the data set.
             let (options, _) = self.options(tokens, index + 3, table.is_some(), read);
             let Some(table) = table else { continue };
@@ -567,6 +592,7 @@ pub fn read(text: &str) -> Program {
         conditions: Vec::new(),
         new_names: Vec::new(),
         hides_names: false,
+        data_step: false,
         first_constant: 0,
     };
     let mut mode = Mode::Open;
@@ -698,6 +724,23 @@ mod tests {
                     if first.x = 'skip' or a || x = 'skip' or x = 'skip' || b or x in (select 'skip') then;\n\
                     if x = 'date'd or x = y or x in y then; y = x + 'skip'; run;\n";
         assert_eq!(constants(text), ["w", "o", "v", "n"]);
+    }
+
+    #[test]
+    fn reads_no_variable_from_an_object_attribute_of_a_data_step() {
+        for statement in [
+            "if h.x = 'a';",
+            "where h.x in ('a');",
+            "h.x = 'a';",
+            "if y then h.x = 'a';",
+            "do while (h.x = 'a'); end;",
+            "select; when (h.x = 'a') y = 1; otherwise; end;",
+            "set b(where=(h.x = 'a'));",
+            "y&i = (h.x = 'a');",
+        ] {
+            assert_eq!(constants(&format!("data a; {statement} run;")), [""; 0], "{statement}");
+        }
+        assert_eq!(constants("data a; set b; proc print data=b; where h.x = 'a'; run;"), ["a"]);
     }
 
     #[test]

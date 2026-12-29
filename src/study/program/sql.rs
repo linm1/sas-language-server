@@ -4,7 +4,10 @@ use std::ops::Range;
 
 use super::aliases::{Aliases, Renames, Scope, resolve, unchecked_constants};
 use super::macro_code::{after_name, attached, holds_macro_code, is_call, skipped_clauses};
-use super::{Column, Name, Parser, Read, after_group, closing, identifier, is, is_macro_code, quoted};
+use super::{
+    Column, Name, Parser, Read, after_group, closing, hides_names_after, hides_names_after_attached, identifier, is,
+    is_macro_code, quoted,
+};
 use crate::diagnostics::semantic::lex::Token;
 
 /// The keywords that can follow a table of PROC SQL, so they are not its alias.
@@ -300,12 +303,15 @@ impl Parser {
                     }
                     at = end;
                 } else if attached(tokens, at) {
+                    // The options of a table that is not read can still hide the names of the query.
+                    aliases.hides_names |= hides_names_after_attached(tokens, at);
                     aliases.places.push(tokens[at].start);
                     at = after_name(tokens, at);
                 } else {
                     table = self.table(tokens[at]);
                     if table.is_none() {
                         aliases.partial = true;
+                        aliases.hides_names |= hides_names_after(tokens, at);
                         // The tables that follow a join in parentheses are read also when its first table is not.
                         let Some(end) = group_end.take().filter(|&end| from && is(tokens.get(end), ",")) else { break };
                         at = end + 1;
@@ -629,6 +635,7 @@ mod tests {
             "select * from clin.dm(rename=(result=flag)) a where a.result='B'",
             "select * from clin.dm(rename=(result=flag)) where flag='B'",
             "select * from clin.dm(rename=(&o=flag)) a where a.flag='B'",
+            "select * from clin.dm(rename=(result=flag)) as &al where a.flag='B'",
             "select * from clin.dm(rename=(result=flag)) a where exists (select 1 from clin.ae b where flag='B')",
             "select * from clin.dm(rename=(&o=flag)) where flag='B'",
             "select * from (select flag from clin.dm(drop=flag rename=(result=flag))) s where s.flag='B'",

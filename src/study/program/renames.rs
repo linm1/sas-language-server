@@ -11,8 +11,7 @@ impl Parser {
     /// or can be one because a `RENAME=` does not show its names.
     pub(super) fn end_step(&mut self) {
         for constant in &mut self.program.constants[self.first_constant..] {
-            let hidden = self.hides_names && constant.qualifier.is_none();
-            constant.unchecked |= hidden || self.new_names.contains(&constant.variable);
+            constant.unchecked |= self.hides_names || self.new_names.contains(&constant.variable);
         }
         self.clear_step();
     }
@@ -21,6 +20,7 @@ impl Parser {
     pub(super) fn clear_step(&mut self) {
         self.new_names.clear();
         self.hides_names = false;
+        self.data_step = false;
         self.first_constant = self.program.constants.len();
     }
 }
@@ -151,6 +151,35 @@ mod tests {
         ] {
             assert_eq!(compared(&text), ["flag"], "{text}");
         }
+    }
+
+    #[test]
+    fn leaves_qualified_and_unqualified_constants_unchecked_when_rename_hides_its_names() {
+        for rename in ["&old=flag", "result='flag'n", "x1-x3=y1-y3"] {
+            for condition in ["flag='B'", "a.flag='B'"] {
+                for text in [
+                    format!("data a; set clin.dm(rename=({rename})); if {condition}; run;"),
+                    format!("proc print data=clin.dm(rename=({rename})); where {condition}; run;"),
+                    format!("data a; set %ds()(rename=({rename})); if {condition}; run;"),
+                    format!("proc print data=%ds()(rename=({rename})); where {condition}; run;"),
+                    format!("data a; set clin.dm%sfx(rename=({rename})); if {condition}; run;"),
+                    format!("proc print data=clin.dm%sfx(rename=({rename})); where {condition}; run;"),
+                    format!("data a; set clin.dm%sfx()(rename=({rename})); if {condition}; run;"),
+                    format!("proc print data=clin.dm%sfx()(rename=({rename})); where {condition}; run;"),
+                    format!("proc sql; select * from clin.dm%sfx()(rename=({rename})) a where {condition}; quit;"),
+                    format!("proc sql; select * from clin.dm(rename=({rename})) a where {condition}; quit;"),
+                    format!("proc sql; select * from clin.dm(rename=({rename})) as &al where {condition}; quit;"),
+                    format!("proc sql; select * from &ds(rename=({rename})) where {condition}; quit;"),
+                    format!("proc sql; select * from &ds(rename=({rename})) a where {condition}; quit;"),
+                    format!("proc sql; select * from clin.dm%sfx(rename=({rename})) a where {condition}; quit;"),
+                    format!("proc sql; select * from %ds()(rename=({rename})) where {condition}; quit;"),
+                ] {
+                    assert_eq!(compared(&text), [""; 0], "{text}");
+                }
+            }
+        }
+        let output = "proc sql; create table t(rename=(x='y'n)) as select * from &ds where flag='B'; quit;";
+        assert_eq!(compared(output), ["flag"]);
     }
 
     #[test]

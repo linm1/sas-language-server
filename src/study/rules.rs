@@ -480,6 +480,28 @@ mod tests {
     }
 
     #[test]
+    fn checks_no_object_attribute_of_a_data_step() {
+        let specs = specs(
+            &[["DM", "ID", "", "", "", ""], ["DM", "RESULT", "", "", "", ""], ["DM", "NUM_ITEMS", "", "DT", "", ""]],
+            &[],
+        );
+        for options in ["drop=num_items rename=(result=num_items id='subject id'n)", "drop=num_items"] {
+            let text = format!(
+                "options validvarname=any; data work.want; set clin.dm({options}); if _n_ = 1 then do; \
+                 declare hash h(); h.defineKey('num_items'); h.defineDone(); end; \
+                 if h.num_items = '0' then output; run;"
+            );
+            assert_eq!(rules(&specs, &text, None), [""; 0], "{text}");
+        }
+        for text in [
+            "data work.want; set clin.dm; if num_items = '0'; run;",
+            "proc sql; select * from clin.dm as a where a.num_items='0'; quit;",
+        ] {
+            assert_eq!(rules(&specs, text, None), ["SAS041"], "{text}");
+        }
+    }
+
+    #[test]
     fn accepts_the_constants_that_the_derivation_or_mapping_text_quotes() {
         let specs = specs(
             &[

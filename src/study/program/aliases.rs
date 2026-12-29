@@ -121,7 +121,8 @@ pub(super) fn unchecked_constants(constants: &mut [Constant], blocks: &[Block], 
                         || names.table(alias).is_none() && is_renamed(&constant.variable, index, blocks, aliases)
                 }
                 Scope::Unresolved => true,
-                Scope::Unread | Scope::Unbound => false,
+                // The alias can stand for a table that `RENAME=` gives the name.
+                Scope::Unread | Scope::Unbound => is_renamed(&constant.variable, index, blocks, aliases),
             },
             None => is_renamed(&constant.variable, index, blocks, aliases),
         };

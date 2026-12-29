@@ -117,11 +117,14 @@ impl Parser {
         }
     }
 
-    /// Records a constant of a variable that is written as `V` or `alias.V`.
+    /// Records a constant of a variable that is written as `V` or `alias.V`. In a DATA step a name such as `h.x` is an
+    /// attribute of an object and no variable, because the step has no table aliases.
     pub(super) fn constant(&mut self, variable: &Token, constant: &Token) {
         let variable_start = variable.start;
         let (qualifier, variable) = match variable.text.split_once('.') {
-            Some((alias, name)) if identifier(alias) && alias != "first" && alias != "last" => (Some(alias), name),
+            Some((alias, name)) if !self.data_step && identifier(alias) && alias != "first" && alias != "last" => {
+                (Some(alias), name)
+            }
             Some(_) => return,
             None => (None, variable.text.as_str()),
         };
@@ -204,7 +207,9 @@ mod tests {
         for context in CONTEXTS {
             for (condition, compared) in CONDITIONS {
                 let text = context.replace("{}", condition);
-                let expected: &[&str] = if compared { &["BAD"] } else { &[] };
+                // `a.flag` of a DATA step is an object attribute and no variable.
+                let attribute = context.starts_with("data ") && condition.starts_with("a.");
+                let expected: &[&str] = if compared && !attribute { &["BAD"] } else { &[] };
                 assert_eq!(constants(&text), expected, "{text}");
             }
         }

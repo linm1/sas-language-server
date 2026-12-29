@@ -654,6 +654,52 @@ fn sas041_data_step_unrenamed_variable_checks_codelist_at_quote() {
     );
 }
 
+fn validate_num_items_codelist(name: &str, code: &str, expected: &[ExpectedFinding<'_>]) {
+    let ws = workbook(
+        name,
+        &[["DM", "ID", "text"], ["DM", "RESULT", "text"], ["DM", "NUM_ITEMS", "text"]],
+        &[["DM.NUM_ITEMS", "A"]],
+    );
+    let result = ws.mcp(study_settings()).ok("validate_sas", json!({"code": code}));
+    assert_rule(result, "SAS041", expected);
+}
+
+#[test]
+fn sas041_num_items_hash_attribute_with_input_options_is_ignored() {
+    validate_num_items_codelist(
+        "hash-attribute-input-options",
+        "options validvarname=any; data work.want; set clin.dm(drop=num_items rename=(result=num_items id='subject id'n)); if _n_ = 1 then do; declare hash h(); h.defineKey('num_items'); h.defineDone(); end; if h.num_items = '0' then output; run;",
+        &[],
+    );
+}
+
+#[test]
+fn sas041_num_items_hash_attribute_is_ignored() {
+    validate_num_items_codelist(
+        "hash-attribute",
+        "options validvarname=any; data work.want; set clin.dm; if _n_ = 1 then do; declare hash h(); h.defineKey('num_items'); h.defineDone(); end; if h.num_items = '0' then output; run;",
+        &[],
+    );
+}
+
+#[test]
+fn sas041_num_items_data_step_variable_is_checked_at_quote() {
+    validate_num_items_codelist(
+        "num-items-data-step-variable",
+        "data work.want; set clin.dm; if num_items = '0' then output; run;",
+        &[("SAS041", 1, 45, &["NUM_ITEMS"])],
+    );
+}
+
+#[test]
+fn sas041_num_items_sql_alias_is_checked_at_quote() {
+    validate_num_items_codelist(
+        "num-items-sql-alias",
+        "proc sql; select a.id from clin.dm as a where a.num_items='0'; quit;",
+        &[("SAS041", 1, 59, &["NUM_ITEMS"])],
+    );
+}
+
 #[test]
 fn sas041_create_table_skips_option_group_with_macro_variable() {
     validate_codelist(
