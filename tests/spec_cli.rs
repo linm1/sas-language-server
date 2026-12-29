@@ -334,6 +334,6 @@ fn scaffold_exits_with_2_for_a_usage_error_or_unusable_folder() {
     for arguments in [vec!["scaffold"], vec!["scaffold", "missing"], vec!["scaffold", "spec", "extra"]] {
         let (code, stdout, stderr) = work.run(&arguments);
         assert_eq!(code, 2, "{arguments:?}");
-        assert!(!stdout.to_lowercase().contains("attrib") && !(stdout.is_empty() && stderr.is_empty()), "{stdout}");
+        assert!(!stdout.to_lowercase().contains("attrib") && (!stdout.is_empty() || !stderr.is_empty()), "{stdout}");
     }
 }
