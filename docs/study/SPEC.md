@@ -41,7 +41,7 @@ A study has one workbook for SDTM and one for ADaM. Both are `.xlsx` files with 
   1. the text of the `Codelist` cell of one of its rows,
   2. the codelist named `D.V`,
   3. the codelist named `V`.
-  A codelist that has no code in the `Codelist` sheet, such as an external dictionary `~EXTERNAL:MedDRA`, gives no codelist. When the rows of one variable name different codelists in the `Codelist` cell, the codes of all of them form its codelist. Codelist names are compared without letter case. Codes are compared exactly, after removing white space at the end.
+  A codelist that has no code in the `Codelist` sheet, such as an external dictionary `~EXTERNAL:MedDRA`, gives no codelist. When the rows of one variable name different codelists in the `Codelist` cell, the codes of all of them form its codelist. Codelist names are compared without letter case. Codes are compared exactly, after removing white space at the end. Codes and decodes are stored with the white space at their end removed.
 - Workbooks are named in the setting `specWorkbooks` (section 4). Several workbooks are merged. A dataset that two workbooks define is taken from the first one that defines it.
 - A workbook is read again when its modification time or size changes. Otherwise the server keeps what it read.
 
@@ -146,7 +146,7 @@ Arguments: `dataset` (string, optional), `variables` (array of strings, optional
   - `codelists` holds every codelist of the listed variables.
   - `methods` holds the methods of the `Methods and Comments` sheet whose `OID` or `Method Name` occurs, compared without case, in the `derivation` or `mapping` of a listed variable.
   - With `variables`, only those variables are listed, in the order given, and a name that the dataset does not have is listed as `{"name": "X", "missing": true}`.
-- An unknown dataset fails with `Unknown dataset: X. Datasets: A, B, ...` (all names, in the order above).
+- An unknown dataset fails with `Unknown dataset: X. Datasets: A, B, ...` (all names, in the order above). X is the given name in upper case, and so is the `name` of a missing variable.
 
 ### 6.2 `scaffold_dataset`
 
