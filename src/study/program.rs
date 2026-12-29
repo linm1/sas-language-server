@@ -364,10 +364,10 @@ impl Parser {
                     }
                 }
                 "where" => {
-                    if compare && !holds_macro_code(value) {
-                        self.comparisons(value);
+                    if compare {
+                        self.condition(value);
                     }
-                    if !dynamic(value) {
+                    if !holds_macro_code(value) {
                         options.variables.extend(where_variables(value));
                     }
                 }
@@ -396,6 +396,13 @@ impl Parser {
             }
         }
         found
+    }
+
+    /// Records the constants of a condition or an expression of a SAS statement, unless it holds macro code.
+    fn condition(&mut self, tokens: &[&Token]) {
+        if !holds_macro_code(tokens) {
+            self.comparisons(tokens);
+        }
     }
 
     /// Records the constants that an expression compares with a variable. A comparison that selects records to remove
@@ -496,7 +503,7 @@ impl Parser {
             // An assignment statement.
             match tokens {
                 [variable, _, constant] if quoted(constant) => self.constant(variable, constant),
-                _ => self.comparisons(&tokens[2..]),
+                _ => self.condition(&tokens[2..]),
             }
             return;
         }
@@ -533,7 +540,7 @@ impl Parser {
                 let then = tokens.iter().position(|token| token.text == "then");
                 // The condition of `then delete` selects records to remove.
                 if !matches!(then.map(|then| &tokens[then + 1..]), Some([action]) if action.text == "delete") {
-                    self.comparisons(&tokens[..then.unwrap_or(tokens.len())]);
+                    self.condition(&tokens[..then.unwrap_or(tokens.len())]);
                 }
                 if let Some(then) = then {
                     self.step_statement(&tokens[then + 1..]);
@@ -542,11 +549,11 @@ impl Parser {
             "else" | "otherwise" => self.step_statement(&tokens[1..]),
             "when" => {
                 let action = after_group(tokens, 1);
-                self.comparisons(&tokens[1..action]);
+                self.condition(&tokens[1..action]);
                 self.step_statement(&tokens[action..]);
             }
-            "do" if is(tokens.get(1), "while") || is(tokens.get(1), "until") => self.comparisons(&tokens[2..]),
-            "where" | "select" => self.comparisons(&tokens[1..]),
+            "do" if is(tokens.get(1), "while") || is(tokens.get(1), "until") => self.condition(&tokens[2..]),
+            "where" | "select" => self.condition(&tokens[1..]),
             _ => {}
         }
     }
@@ -563,7 +570,7 @@ impl Parser {
             return;
         }
         if is(tokens.first(), "where") {
-            self.comparisons(&tokens[1..]);
+            self.condition(&tokens[1..]);
             return;
         }
         for (index, token) in tokens.iter().enumerate() {

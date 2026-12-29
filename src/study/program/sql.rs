@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use super::macro_code::{after_name, attached, skipped_where};
+use super::macro_code::{after_name, attached, skipped_clauses};
 use super::{Column, Name, Parser, Read, Table, after_group, closing, identifier, is, quoted};
 use crate::diagnostics::semantic::lex::Token;
 
@@ -116,7 +116,7 @@ impl Parser {
             self.columns(index, block, &blocks, &aliases);
             self.selected_constants(&block.tokens);
         }
-        let skipped = skipped_where(tokens);
+        let skipped = skipped_clauses(tokens);
         if !skipped.is_empty() {
             let kept = |byte: usize| !skipped.iter().any(|clause| clause.contains(&byte));
             self.program.columns.retain(|column| kept(column.name.start));

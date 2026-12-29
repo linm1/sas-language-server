@@ -219,18 +219,18 @@ impl<'a> Check<'a> {
     fn keep_names(&mut self, step: &DataStep, targets: &[Target]) {
         const HINT: &str = "Keep only variables of the specification.";
         for name in step.keeps.iter().flat_map(|keep| &keep.names) {
-            let lacks = |target: &&Target| {
-                target.dataset.variable(renamed(&name.text, [&step.rename, target.rename])).is_none()
-            };
-            if let Some(target) = targets.iter().find(lacks) {
-                let message = absent(target.dataset, &name.text);
+            let mut given = targets.iter().map(|target| (target, renamed(&name.text, [&step.rename, target.rename])));
+            if let Some((target, new)) = given.find(|(target, new)| target.dataset.variable(new).is_none()) {
+                let message = absent(target.dataset, new);
                 self.report("SAS042", (name.start, name.end), message, HINT);
             }
         }
         for target in targets {
             for name in target.keep.iter().flat_map(|keep| &keep.names) {
-                if target.dataset.variable(renamed(&name.text, [target.rename, &[]])).is_none() {
-                    let message = absent(target.dataset, &name.text);
+                // The names of the option are those that the RENAME statement has given.
+                let new = renamed(&name.text, [target.rename, &[]]);
+                if target.dataset.variable(new).is_none() {
+                    let message = absent(target.dataset, new);
                     self.report("SAS042", (name.start, name.end), message, HINT);
                 }
             }
@@ -529,6 +529,7 @@ mod tests {
         for text in [
             "data a; set adam.adxx(where=(dtype='BAD' and &predicate.)); run;",
             "data a; set adam.adxx(where=(typo='Y' and %predicate)); run;",
+            "data a; set adam.adxx(where=(typo='Y' & dtype='BAD' & &p)); run;",
             "proc sort data=adam.adxx(where=(dtype='BAD' and &predicate.)) out=b; run;",
             "proc sql; select * from adam.adxx a where a.typo='Y' and &predicate.; quit;",
             "proc sql; select * from adam.adxx a where a.dtype='BAD' and &predicate. order by 1; quit;",
@@ -540,6 +541,7 @@ mod tests {
         }
         for (text, expected) in [
             ("data a; set adam.adxx(where=(dtype='BAD' & dtype='DERIVED')); run;", vec!["SAS041"]),
+            ("data a; set adam.adxx(where=(typo='Y' & dtype='DERIVED')); run;", vec!["SAS040"]),
             ("proc sql; select a.typo from adam.adxx a where a.dtype='BAD' and &p; quit;", vec!["SAS040"]),
             ("proc sql; select * from adam.adxx a where a.dtype='BAD' & a.dtype='DERIVED'; quit;", vec!["SAS041"]),
             ("proc sql; select * from adam.adxx a where a.x='&y' and a.dtype='DERIVED'; quit;", vec!["SAS040"]),
@@ -590,5 +592,77 @@ mod tests {
             assert_eq!(rules(&specs, text, None).len(), expected, "{text}");
         }
         assert_eq!(rules(&specs, "data adxx %suffix; keep other; run;", None), ["SAS042", "SAS043"]);
+    }
+
+    #[test]
+    fn names_a_kept_variable_as_rename_names_it() {
+        let specs = specs(&[["ADXX", "STUDYID", "", "", "", ""]], &[]);
+        let text = "data adxx; rename studyid=other; keep studyid; run;";
+        assert_eq!(
+            messages(&specs, text),
+            ["ADXX has no variable OTHER", "KEEP leaves out variables of ADXX: STUDYID"]
+        );
+        // The names of a KEEP= option are those that the RENAME statement has given.
+        let text = "data adxx(keep=studyid); rename tmp=studyid; run;";
+        assert_eq!(rules(&specs, text, None), [""; 0]);
+    }
+
+    #[test]
+    fn skips_a_statement_or_clause_that_holds_macro_code() {
+        let specs = specs(&[["ADXX", "DTYPE", "", "DT", "", ""]], &[]);
+        let read = "data a; set adam.adxx;";
+        for part in [
+            "where dtype='BAD' and &p.",
+            "where dtype='BAD' and %p",
+            "if dtype='BAD' and &p then x=1",
+            "if x then y=1; else if dtype='BAD' and %p then x=1",
+            "select; when (dtype='BAD' and &p) x=1; otherwise; end",
+            "do while (dtype='BAD' and &p); end",
+            "do until (dtype='BAD' and %p); end",
+            "flag = dtype='BAD' and &p",
+        ] {
+            let text = format!("{read} {part}; run;");
+            assert_eq!(rules(&specs, &text, None), [""; 0], "{text}");
+        }
+        let procedure = "proc print data=adam.adxx; where dtype='BAD' and &p; run;";
+        assert_eq!(rules(&specs, procedure, None), [""; 0]);
+        for clause in [
+            "join adam.adxx b on a.dtype='BAD' and &p",
+            "left join adam.adxx b on a.typo=b.dtype and %p",
+            "where a.x=1 and &p group by a.dtype having a.dtype='BAD' and &p",
+            "group by a.dtype having a.typo='BAD' and &p order by 1",
+        ] {
+            let text = format!("proc sql; select a.dtype from adam.adxx a {clause}; quit;");
+            assert_eq!(rules(&specs, &text, None), [""; 0], "{text}");
+        }
+    }
+
+    #[test]
+    fn checks_the_statements_and_clauses_beside_those_that_hold_macro_code() {
+        let specs = specs(&[["ADXX", "DTYPE", "", "DT", "", ""]], &[]);
+        let read = "data a; set adam.adxx;";
+        for part in [
+            "where dtype='BAD' & x=1",
+            "if dtype='BAD' & x=1 then y=1",
+            "if &p then dtype='BAD'",
+            "if dtype='BAD' then y=&value",
+            "select; when (dtype='BAD') y=&value; otherwise; end",
+        ] {
+            let text = format!("{read} {part}; run;");
+            assert_eq!(rules(&specs, &text, None), ["SAS041"], "{text}");
+        }
+        let procedure = "proc print data=adam.adxx; where dtype='BAD'; run;";
+        assert_eq!(rules(&specs, procedure, None), ["SAS041"]);
+        for clause in [
+            "join adam.adxx b on a.dtype='BAD' join &lib..c on 1=1",
+            "join adam.adxx b on a.dtype='BAD' where &p",
+            "join adam.adxx b on a.x=&p where a.dtype='BAD'",
+            "join adam.adxx b on a.dtype='BAD', &lib..c",
+            "where a.dtype='BAD' group by a.dtype having &p",
+            "group by a.dtype having a.dtype='BAD' order by &p",
+        ] {
+            let text = format!("proc sql; select a.dtype from adam.adxx a {clause}; quit;");
+            assert_eq!(rules(&specs, &text, None), ["SAS041"], "{text}");
+        }
     }
 }

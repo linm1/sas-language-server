@@ -5,8 +5,23 @@ use std::ops::Range;
 use super::{after_group, is, quoted};
 use crate::diagnostics::semantic::lex::Token;
 
-/// The words that end a WHERE clause of PROC SQL.
-const AFTER_WHERE: [&str; 6] = ["except", "group", "having", "intersect", "order", "union"];
+/// The tokens that end a WHERE, ON or HAVING clause of PROC SQL outside parentheses. LEFT, RIGHT and FULL are not
+/// listed, because they are also functions and a `join` follows them.
+const CLAUSE_ENDS: [&str; 13] = [
+    ",",
+    "cross",
+    "except",
+    "group",
+    "having",
+    "inner",
+    "intersect",
+    "join",
+    "natural",
+    "on",
+    "order",
+    "union",
+    "where",
+];
 
 /// Returns true when a token outside quotation marks calls a macro or refers to a macro variable. A `&` that stands
 /// alone is the operator AND.
@@ -59,7 +74,7 @@ pub(super) fn after_name(tokens: &[&Token], mut at: usize) -> usize {
     at + 1
 }
 
-/// Returns the index at which the WHERE clause that starts at `from` ends.
+/// Returns the index at which the clause that starts at `from` ends.
 fn clause_end(tokens: &[&Token], from: usize) -> usize {
     let mut depth = 0usize;
     for (index, token) in tokens.iter().enumerate().skip(from) {
@@ -67,19 +82,21 @@ fn clause_end(tokens: &[&Token], from: usize) -> usize {
             "(" => depth += 1,
             ")" if depth == 0 => return index,
             ")" => depth -= 1,
-            word if depth == 0 && AFTER_WHERE.contains(&word) => return index,
+            word if depth == 0 && CLAUSE_ENDS.contains(&word) => return index,
             _ => {}
         }
     }
     tokens.len()
 }
 
-/// Returns the bytes of each WHERE clause and `WHERE=` option of a statement of PROC SQL that holds macro code.
-pub(super) fn skipped_where(tokens: &[&Token]) -> Vec<Range<usize>> {
-    let wheres = tokens.iter().enumerate().filter(|(_, token)| token.text == "where");
-    wheres
-        .filter_map(|(index, _)| {
-            let clause = if is(tokens.get(index + 1), "=") {
+/// Returns the bytes of each WHERE, ON and HAVING clause and `WHERE=` option of a statement of PROC SQL that holds
+/// macro code.
+pub(super) fn skipped_clauses(tokens: &[&Token]) -> Vec<Range<usize>> {
+    let clauses =
+        tokens.iter().enumerate().filter(|(_, token)| matches!(token.text.as_str(), "having" | "on" | "where"));
+    clauses
+        .filter_map(|(index, token)| {
+            let clause = if token.text == "where" && is(tokens.get(index + 1), "=") {
                 &tokens[index + 2..after_group(tokens, index + 2)]
             } else {
                 &tokens[index + 1..clause_end(tokens, index + 1)]
