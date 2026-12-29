@@ -66,6 +66,8 @@ programs, one defect each, marked `/*@class*/` on the defect line.
   SAS026 finding at any severity. 33 macro variables of the study are created by a corpus macro from a parameter, as
   `%m_count(data=adam.adsl, mvar=n1);` and `%m_trtmeta(prefix=bign);`, and the calls define them.
 
+SAS031 and SAS032 have no class in the catalogue. Their reported and silent programs are in `tests/semantic_rules.rs`.
+
 ## Catalogue
 
 Static: decidable from the source text. Runtime: needs the data or a SAS session.

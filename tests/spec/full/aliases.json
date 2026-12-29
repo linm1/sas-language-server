@@ -1,0 +1,9 @@
+{
+ "groups": {
+  "Lab Panel": "LAB"
+ },
+ "param_group": {
+  "MARKA": "LAB",
+  "MARKB": "LAB"
+ }
+}

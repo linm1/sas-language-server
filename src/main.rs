@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use lsp_server::Connection;
 use sas_language_server::server::Server;
-use sas_language_server::{check, mcp};
+use sas_language_server::{check, mcp, scaffold, spec};
 
 const USAGE: &str = "\
 Usage: sas-language-server [--stdio]
@@ -31,12 +31,26 @@ Options:
   --help          Print this text.
 ";
 
+/// The usage of the subcommands that read a specdata folder, printed after their usage errors.
+const SPEC_USAGE: &str = "\
+Usage: sas-language-server spec [--format text|json] PROGRAM SPECDIR
+       sas-language-server scaffold SPECDIR
+
+spec compares a QC program with spec data and exits with 0 without differences, 1 with differences and 2 when the
+program or the spec data cannot be used. scaffold prints the ATTRIB statement, parameter assignments and KEEP list of
+the spec data of a dataset.
+";
+
 /// What the command line asks for.
 enum Mode {
     Lsp,
     Mcp(Vec<PathBuf>, bool),
     /// The arguments after `check`.
     Check(Vec<OsString>),
+    /// The arguments after `spec`.
+    Spec(Vec<OsString>),
+    /// The arguments after `scaffold`.
+    Scaffold(Vec<OsString>),
     /// Print a text on standard output and exit with code 0.
     Print(String),
 }
@@ -49,15 +63,22 @@ fn main() -> ExitCode {
         }
         Ok(Mode::Lsp) => serve_lsp(),
         Ok(Mode::Mcp(roots, legacy_tools)) => serve_mcp(roots, legacy_tools),
-        Ok(Mode::Check(arguments)) => check::run(arguments).unwrap_or_else(|message| {
-            eprintln!("{message}\n\n{USAGE}");
-            ExitCode::from(2)
-        }),
+        Ok(Mode::Check(arguments)) => subcommand(check::run(arguments), USAGE),
+        Ok(Mode::Spec(arguments)) => subcommand(spec::run(arguments), SPEC_USAGE),
+        Ok(Mode::Scaffold(arguments)) => subcommand(scaffold::run(arguments), SPEC_USAGE),
         Err(message) => {
             eprintln!("{message}\n\n{USAGE}");
             ExitCode::from(2)
         }
     }
+}
+
+/// Returns the exit code of a subcommand, or prints the usage after the message of a usage error.
+fn subcommand(result: Result<ExitCode, String>, usage: &str) -> ExitCode {
+    result.unwrap_or_else(|message| {
+        eprintln!("{message}\n\n{usage}");
+        ExitCode::from(2)
+    })
 }
 
 /// Reads the arguments in order. `--help` and `--version` end the reading when they are reached, and a usage error
@@ -66,6 +87,12 @@ fn parse_arguments(arguments: impl Iterator<Item = OsString>) -> Result<Mode, St
     let mut arguments = arguments.peekable();
     if arguments.next_if(|argument| argument == "check").is_some() {
         return Ok(Mode::Check(arguments.collect()));
+    }
+    if arguments.next_if(|argument| argument == "spec").is_some() {
+        return Ok(Mode::Spec(arguments.collect()));
+    }
+    if arguments.next_if(|argument| argument == "scaffold").is_some() {
+        return Ok(Mode::Scaffold(arguments.collect()));
     }
     let (mut stdio, mut mcp, mut legacy_tools) = (false, false, false);
     let mut roots = Vec::new();

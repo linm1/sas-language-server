@@ -183,6 +183,61 @@ fn includes_information_only_when_asked_and_rejects_other_arguments() {
 }
 
 #[test]
+fn check_spec_returns_the_json_of_spec() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/spec");
+    let read = |name: &str| fs::read_to_string(fixture.join(name)).unwrap().replace("\r\n", "\n");
+    let program = read("full.sas");
+    let changed = program.replace("AVAL num ADT", "AVAL char ADT");
+    let base =
+        tree("check-spec", &[("root/good.sas", &program), ("root/bad.sas", &changed), ("outside.sas", &program)]);
+    let root = base.join("root");
+    for folder in ["root/spec", "root/partial", "root/newer", "outside-spec"] {
+        fs::create_dir_all(base.join(folder)).unwrap();
+        for entry in fs::read_dir(fixture.join("full")).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(entry.path(), base.join(folder).join(entry.file_name())).unwrap();
+        }
+    }
+    fs::remove_file(root.join("partial/rules.json")).unwrap();
+    fs::write(root.join("newer/specdata.json"), "{\"schema\": 2}").unwrap();
+    let mut mcp = Mcp::serve(base.clone(), std::slice::from_ref(&root), None);
+    let result = mcp.ok("check_spec", json!({ "file": "good.sas", "spec_dir": "spec" }));
+    assert_eq!(result["differences"], json!([]), "{result}");
+    assert_eq!((&result["count"], &result["not_checked"]), (&json!(0), &json!([])));
+    let result = mcp.ok("check_spec", json!({ "file": "bad.sas", "spec_dir": "partial" }));
+    let expected = json!([{ "area": "VARIABLE", "row": 15, "line": 6, "message": "AVAL type char, spec num" }]);
+    assert_eq!(result["differences"], expected, "{result}");
+    assert_eq!((&result["count"], &result["not_checked"]), (&json!(1), &json!(["rules"])));
+    assert!(result["program"].as_str().unwrap().ends_with("bad.sas"), "{result}");
+    assert!(result["spec"].as_str().unwrap().ends_with("partial"), "{result}");
+    let output = Command::new(env!("CARGO_BIN_EXE_sas-language-server"))
+        .args(["spec", "--format", "json", "bad.sas", "partial"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    for key in ["differences", "not_checked", "count"] {
+        assert_eq!(result[key], report[key], "{key}");
+    }
+    for (file, spec_dir, given) in [
+        ("../outside.sas", "spec", "../outside.sas"),
+        ("../missing.sas", "spec", "../missing.sas"),
+        ("good.sas", "../outside-spec", "../outside-spec"),
+        ("good.sas", "../no-spec", "../no-spec"),
+    ] {
+        let message = mcp.error("check_spec", json!({ "file": file, "spec_dir": spec_dir }));
+        assert_eq!(message, format!("Path is outside the workspace roots: {given}"));
+    }
+    for arguments in [json!({}), json!({ "file": "good.sas" }), json!({ "spec_dir": "spec" })] {
+        assert!(mcp.error("check_spec", arguments).starts_with("Invalid arguments: "));
+    }
+    let missing = mcp.error("check_spec", json!({ "file": "none.sas", "spec_dir": "spec" }));
+    assert!(missing.starts_with("File not found: "), "{missing}");
+    let newer = mcp.error("check_spec", json!({ "file": "good.sas", "spec_dir": "newer" }));
+    assert!(newer.to_lowercase().contains("schema"), "{newer}");
+}
+
+#[test]
 fn diagnoses_every_file_of_the_workspace() {
     let files = [("bad.sas", "proc sort data=a; run;\n"), ("good.sas", "data a; run;\n")];
     let mut mcp = Mcp::start("diagnose", &files);

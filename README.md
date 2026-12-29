@@ -168,7 +168,7 @@ The semantic tokens of the server replace the colours of the TextMate grammars o
 
 ## Agent mode
 
-`sas-language-server --mcp` speaks the [Model Context Protocol](https://modelcontextprotocol.io/specification/2025-06-18) over standard input and output, with one JSON-RPC message per line. It lists 7 tools for agents, which count lines and columns from 1 and are described in [`docs/validation/CONTRACT.md`](docs/validation/CONTRACT.md): `validate_sas`, `diagnose`, `find_symbol`, `references`, `rename_edits`, `outline` and `explain_at`. Every path that they read is inside a workspace root. With `--legacy-tools` it also lists 25 tools, one for each request of the language server and `sas_diagnostics` for the diagnostics that the server publishes, and they can be called without the flag too. Each of the 25 tools builds the parameters of its LSP request from its arguments and returns the result of the language server unchanged in `structuredContent.result` and as JSON text. `tools/list` describes the arguments of every tool.
+`sas-language-server --mcp` speaks the [Model Context Protocol](https://modelcontextprotocol.io/specification/2025-06-18) over standard input and output, with one JSON-RPC message per line. It lists 8 tools for agents, which count lines and columns from 1 and are described in [`docs/validation/CONTRACT.md`](docs/validation/CONTRACT.md): `validate_sas`, `diagnose`, `find_symbol`, `references`, `rename_edits`, `outline` and `explain_at`. Every path that they read is inside a workspace root. With `--legacy-tools` it also lists 25 tools, one for each request of the language server and `sas_diagnostics` for the diagnostics that the server publishes, and they can be called without the flag too. Each of the 25 tools builds the parameters of its LSP request from its arguments and returns the result of the language server unchanged in `structuredContent.result` and as JSON text. `tools/list` describes the arguments of every tool.
 
 | Tools | LSP requests |
 |---|---|
@@ -278,7 +278,7 @@ The hook configuration files are `.claude/settings.json`, `.codex/hooks.json`, `
 | `src/server.rs` | capabilities, the initialize handshake, document synchronisation, background indexing, cancellation and the dispatch of requests |
 | `src/mcp/mod.rs` | the MCP mode, its JSON-RPC messages, `initialize` and `tools/call` |
 | `src/mcp/tools.rs` | the tools and the LSP parameters that each tool builds |
-| `src/mcp/agent.rs` | the 7 agent tools |
+| `src/mcp/agent.rs` | the 8 agent tools |
 | `src/mcp/arguments.rs` | the parameters of the tools, their schemas and the check of the arguments |
 | `src/mcp/session.rs` | one language server state per position encoding and the run of a tool call |
 | `src/mcp/documents.rs` | the files that the MCP mode reads again when they change on disk |
@@ -297,7 +297,9 @@ The hook configuration files are `.claude/settings.json`, `.codex/hooks.json`, `
 | `src/links.rs` | document links |
 | `src/diagnostics.rs`, `src/diagnostics/rules.rs` | diagnostics, their rules and quick fixes |
 | `src/diagnostics/recovery.rs` | the position of syntax errors, unbalanced quotes and the suppression of follow-up errors |
+| `src/diagnostics/semantic.rs`, `src/diagnostics/semantic/` | SAS031 and SAS032, which read the program as statements and steps |
 | `src/check.rs` | the `check` command and the hooks |
+| `src/spec/`, `src/scaffold.rs` | the `spec` and `scaffold` commands |
 | `src/validate.rs` | the findings as `check` and the agent tools report them, and the files that a check needs |
 | `src/roots.rs` | the workspace roots and the check that a path is inside them |
 | `src/semantic.rs` | semantic tokens |
@@ -326,3 +328,7 @@ The hook configuration files are `.claude/settings.json`, `.codex/hooks.json`, `
 - No macro is expanded. Code that a macro generates is not analysed, and a name that contains a macro reference is not resolved.
 - The variables of a data set are known only when a step of the workspace creates it or it is one of the built-in SASHELP data sets. Procedures other than PROC SORT and PROC SQL are not followed.
 - The descriptions of built-in elements are short summaries. They cover the common functions, procedures and statements, not every one.
+
+## Spec data
+
+`sas-language-server spec [--format text|json] PROGRAM SPECDIR` compares a QC program with the spec data in a folder of JSON files, and `sas-language-server scaffold SPECDIR` prints the `ATTRIB` statement, parameter assignments, `KEEP` list and the `spec_var` and `param_lk` DATALINES blocks of the dataset. In agent mode the tool `check_spec` (`file`, `spec_dir`) returns the JSON of `spec`, so the agent surface has 8 tools. `docs/validation/CONTRACT.md` describes the files, the output and the exit codes, and the rules SAS031 and SAS032 of `check`. The source is in `src/spec/`, `src/scaffold.rs` and `src/diagnostics/semantic/`.

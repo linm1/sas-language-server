@@ -18,6 +18,7 @@ use crate::diagnostics::{self, Finding};
 use crate::document::Document;
 use crate::language::Dialect;
 use crate::roots::{self, Roots};
+use crate::spec::{self, data};
 use crate::text::{Encoding, LineIndex};
 use crate::validate::{finding_json, limited, reported, summary};
 use crate::workspace::parallel;
@@ -81,6 +82,7 @@ impl Session {
     pub(super) fn agent_call(&mut self, tool: AgentTool, arguments: &Arguments) -> Result<Value, String> {
         match tool {
             AgentTool::Validate => self.validate(arguments),
+            AgentTool::CheckSpec => self.check_spec(arguments),
             AgentTool::Diagnose => match text(arguments, "file") {
                 Some(file) => self.validate_file(file, false),
                 None => self.diagnose_workspace(),
@@ -123,6 +125,20 @@ impl Session {
                 }))
             }
         }
+    }
+
+    /// Returns the JSON of `spec`. The program, the folder and each of its files have to be inside the roots.
+    fn check_spec(&mut self, arguments: &Arguments) -> Result<Value, String> {
+        let file = text(arguments, "file").unwrap_or_default();
+        let folder = text(arguments, "spec_dir").unwrap_or_default();
+        let path = self.resolve(file)?;
+        let directory = self.resolve(folder)?;
+        let content = read(&self.roots, &path, file)?;
+        let roots = &self.roots;
+        let files =
+            |json: &Path| data::read_file(&roots.real(json).ok_or_else(|| roots::outside(&json.to_string_lossy()))?);
+        let report = spec::report(&content, &directory, &files).map_err(|lines| lines.join("\n"))?;
+        Ok(report.json(&self.relative(&path), &self.relative(&directory)))
     }
 
     /// Sends a request about the position of the arguments to the server of UTF-16 positions.

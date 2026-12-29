@@ -42,6 +42,7 @@ pub enum AgentTool {
     RenameEdits,
     Outline,
     ExplainAt,
+    CheckSpec,
 }
 
 /// A tool of the MCP mode.
@@ -159,6 +160,11 @@ const OPTIONAL_FILE: Param = Param {
 };
 const AT_FILE: Param =
     Param { name: "file", kind: Kind::File, description: "A SAS file, absolute or relative to the first root." };
+const SPEC_DIR: Param = Param {
+    name: "spec_dir",
+    kind: Kind::File,
+    description: "The specdata folder of the dataset, absolute or relative to the first root.",
+};
 const ONE_BASED: Kind = Kind::Integer { minimum: 1, maximum: None, default: None };
 const AT_LINE_NUMBER: Param = Param { name: "line", kind: ONE_BASED, description: "The 1-based line." };
 const COLUMN: Param = Param { name: "column", kind: ONE_BASED, description: "The 1-based column." };
@@ -205,7 +211,7 @@ const fn agent(
 }
 
 /// The tools that `tools/list` lists.
-pub static AGENT_TOOLS: [Tool; 7] = [
+pub static AGENT_TOOLS: [Tool; 8] = [
     agent(
         "validate_sas",
         "Validate SAS",
@@ -237,6 +243,13 @@ pub static AGENT_TOOLS: [Tool; 7] = [
     ),
     agent("outline", "Outline", "List the steps and macros of a file.", &[&[AT_FILE]], AgentTool::Outline),
     agent("explain_at", "Explain", "Describe the symbol at a position.", &[AT], AgentTool::ExplainAt),
+    agent(
+        "check_spec",
+        "Check against spec",
+        "Compare a QC SAS program with the spec data of a specdata folder and list the differences.",
+        &[&[AT_FILE, SPEC_DIR]],
+        AgentTool::CheckSpec,
+    ),
 ];
 
 /// The tools of the language server, which `--legacy-tools` lists.

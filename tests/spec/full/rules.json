@@ -1,0 +1,4 @@
+[
+ {"row":60,"what":"late records","text":"if SCORE < BASE - 3 then output;"},
+ {"row":61,"what":"parameters","text":"where=(PARAMCD in (\"MARKA\", \"MARKB\"))","count":2}
+]

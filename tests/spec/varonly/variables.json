@@ -1,0 +1,11 @@
+[
+ {"row":10,"order":1,"name":"STUDYID","label":"Study Identifier","type":"text","length":"~ASDATA","format":""},
+ {"row":11,"order":2,"name":"USUBJID","label":"Subject's Unique Identifier","type":"text","length":"40","format":""},
+ {"row":12,"order":3,"name":"PARAMCD","label":"Parameter Code","type":"text","length":"8","format":""},
+ {"row":13,"order":4,"name":"PARAM","label":"Parameter","type":"text","length":"40","format":""},
+ {"row":14,"order":5,"name":"PARAMN","label":"Parameter Number","type":"integer","length":"8","format":""},
+ {"row":15,"order":6,"name":"AVAL","label":"Analysis Value (µg/L)","type":"float","length":"8","format":""},
+ {"row":16,"order":7,"name":"ADT","label":"Analysis Date","type":"integer","length":"8","format":"date9"},
+ {"row":17,"order":8,"name":"AVISIT","label":"Analysis Visit","type":"text","length":"20","format":""},
+ {"row":18,"order":9,"name":"AVISITN","label":"Analysis Visit Number","type":"integer","length":"~ASDATA","format":""}
+]

@@ -931,6 +931,21 @@ fn tools_list_offers_exactly_the_tools_of_the_capabilities() {
     let mut mcp = McpClient::start(&fixture.root, None);
     // The tools of the agent surface come first and have no LSP request.
     let mut tools = mcp.tools();
+    let agent: Vec<&str> =
+        tools.iter().filter_map(|tool| tool["name"].as_str()).filter(|name| !name.starts_with("sas_")).collect();
+    assert_eq!(
+        agent,
+        [
+            "validate_sas",
+            "diagnose",
+            "find_symbol",
+            "references",
+            "rename_edits",
+            "outline",
+            "explain_at",
+            "check_spec"
+        ]
+    );
     tools.retain(|tool| tool["name"].as_str().is_some_and(|name| name.starts_with("sas_")));
     let names: Vec<&str> = tools.iter().map(|tool| tool["name"].as_str().unwrap_or("")).collect();
     assert_eq!(names, TOOLS);

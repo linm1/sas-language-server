@@ -126,7 +126,7 @@ The `instructions` text tells the agent to call `validate_sas` after it writes a
 
 ### 2.4 tools/list
 
-The result is `{"tools":[...]}` and no `nextCursor`. It holds the 7 tools `validate_sas`, `diagnose`, `find_symbol`, `references`, `rename_edits`, `outline` and `explain_at`, whose arguments and results `docs/validation/CONTRACT.md` describes. With `--legacy-tools` the 25 tools of section 3 follow them in the order of the table in section 3.2. The 25 tools can be called with or without the flag. A `params.cursor` is ignored. Each tool object has these keys.
+The result is `{"tools":[...]}` and no `nextCursor`. It holds the 8 tools `validate_sas`, `diagnose`, `find_symbol`, `references`, `rename_edits`, `outline`, `explain_at` and `check_spec`, whose arguments and results `docs/validation/CONTRACT.md` describes. With `--legacy-tools` the 25 tools of section 3 follow them in the order of the table in section 3.2. The 25 tools can be called with or without the flag. A `params.cursor` is ignored. Each tool object has these keys.
 
 - `name`, the name in the table.
 - `title`, a short human readable name.

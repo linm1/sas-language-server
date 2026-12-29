@@ -13,6 +13,7 @@ mod rule_tests_wave1b;
 #[cfg(test)]
 mod rule_tests_workspace;
 mod rules;
+mod semantic;
 
 use std::collections::{HashMap, HashSet};
 
@@ -105,6 +106,7 @@ pub fn findings(workspace: &Workspace, document: &Document) -> Vec<Finding> {
         let unclosed = errors.iter().any(|finding| finding.rule == "SAS003");
         found.retain(|finding| !(unclosed && matches!(finding.rule, "SAS011" | "SAS012")));
         found.extend(errors);
+        semantic::check(document, &mut found);
     } else {
         found.extend(errors.into_iter().map(|error| error.finding));
     }
