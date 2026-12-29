@@ -366,6 +366,38 @@ mod tests {
         }
     }
 
+    /// Returns the values of the constants that the rules check in a query.
+    fn values(query: &str) -> Vec<String> {
+        let program = read(&format!("proc sql; {query}; quit;"));
+        program.constants.into_iter().map(|constant| constant.value).collect()
+    }
+
+    #[test]
+    fn checks_a_comparison_that_is_a_select_item() {
+        for query in [
+            "select a.flag='BAD' as invalid from clin.dm a",
+            "select distinct a.flag='BAD' as x from clin.dm a",
+            "select unique a.flag='BAD' as x from clin.dm a",
+            "select a.id, a.flag='BAD' as y from clin.dm a",
+            "select a.flag='BAD' from clin.dm a",
+            "select a.flag='BAD' into :m from clin.dm a",
+            "select 'BAD'=a.flag as x from clin.dm a",
+            "select a.flag in ('BAD') as x from clin.dm a",
+        ] {
+            assert_eq!(values(query), ["BAD"], "{query}");
+        }
+        let program = read("proc sql; select a.flag='BAD' as invalid from clin.dm a; quit;");
+        assert_eq!(program.constants[0].variable, "flag");
+        assert_eq!(program.constants[0].start, 24);
+    }
+
+    #[test]
+    fn leaves_out_a_select_item_that_selects_records_to_remove() {
+        for query in ["select a.flag ne 'BAD' as x from clin.dm a", "select not (a.flag='BAD') as x from clin.dm a"] {
+            assert_eq!(values(query), [""; 0], "{query}");
+        }
+    }
+
     #[test]
     fn takes_a_constant_after_unique_as_after_distinct() {
         for word in ["distinct", "unique"] {

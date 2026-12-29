@@ -184,6 +184,35 @@ quit;",
 }
 
 #[test]
+fn sql_select_item_comparisons_check_codelists() {
+    let ws = Workspace::new("recheck-sql-select-comparisons");
+    let mut book = Workbook::new();
+    let variables = book.add_worksheet().set_name("Variable Metadata").unwrap();
+    variables.write_row(0, 0, ["Dataset Name", "Variable Name"]).unwrap();
+    variables.write_row(1, 0, ["DM", "ID"]).unwrap();
+    variables.write_row(2, 0, ["DM", "FLAG"]).unwrap();
+    let codes = book.add_worksheet().set_name("Codelist").unwrap();
+    codes.write_row(0, 0, ["Codelist Name", "Code"]).unwrap();
+    codes.write_row(1, 0, ["DM.FLAG", "A"]).unwrap();
+    book.save(ws.root.join("study.xlsx")).unwrap();
+
+    let code = "proc sql; select a.flag='BAD' as invalid from clin.dm a; quit;
+proc sql; select distinct a.flag='BAD' as x from clin.dm a; quit;
+proc sql; select unique a.flag='BAD' as x from clin.dm a; quit;
+proc sql; select a.id, a.flag='BAD' as y from clin.dm a; quit;";
+    let result = ws.mcp(study_settings()).ok("validate_sas", json!({"code": code}));
+    assert_findings(
+        &result,
+        &[
+            ("SAS041", 1, 25, &["FLAG"]),
+            ("SAS041", 2, 34, &["FLAG"]),
+            ("SAS041", 3, 32, &["FLAG"]),
+            ("SAS041", 4, 31, &["FLAG"]),
+        ],
+    );
+}
+
+#[test]
 fn sql_create_table_with_macro_prefix_skips_target_name_as_column() {
     validate(
         "recheck-create-table-macro",
@@ -278,6 +307,32 @@ append base=work.scratch data=clin.dm(keep=bad);
 run;
 quit;",
         &[],
+    );
+}
+
+#[test]
+fn proc_datasets_append_base_skips_column_checks() {
+    validate("recheck-proc-append-base", "proc datasets; append base=clin.dm data=work.x(keep=bad); run;", &[]);
+}
+
+#[test]
+fn proc_freq_data_option_checks_input_columns() {
+    validate("recheck-proc-freq-data", "proc freq data=clin.dm(keep=bad); run;", &[("SAS040", 1, 29, &["DM", "BAD"])]);
+}
+
+#[test]
+fn proc_freq_tables_out_supplies_target_codelist() {
+    validate(
+        "recheck-proc-freq-tables-out",
+        "data work.src;
+flag='A';
+label flag='Source flag';
+scratch=1;
+keep flag scratch;
+run;
+proc freq data=work.src; tables flag / out=work.adxx; run;
+proc sql; select 'BAD' as flag from work.src; quit;",
+        &[("SAS041", 8, 18, &["FLAG"])],
     );
 }
 

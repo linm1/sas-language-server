@@ -159,17 +159,20 @@ const WHERE_WORDS: [&str; 18] = [
 ];
 
 /// The tokens before which a compared operand can start.
-const BEFORE: [&str; 16] =
-    ["(", ",", "&", "|", "!", "also", "and", "else", "having", "if", "not", "on", "or", "then", "until", "when"];
+const BEFORE: [&str; 19] = [
+    "(", ",", "&", "|", "!", "also", "and", "distinct", "else", "having", "if", "not", "on", "or", "select", "then",
+    "unique", "until", "when",
+];
 
 /// The tokens after which a compared operand has ended.
-const AFTER: [&str; 24] = [
+const AFTER: [&str; 25] = [
     ")",
     ",",
     "&",
     "|",
     "!",
     "and",
+    "as",
     "cross",
     "else",
     "end",

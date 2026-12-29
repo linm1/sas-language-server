@@ -876,7 +876,7 @@ fn make_replacement_seed(
     })
 }
 
-/// Collects single top-level `%LET` assignments whose value is a one-level or two-level SAS name without `&` or `%`.
+/// Resolves a name when its only `%LET` is outside a macro and assigns a literal SAS dataset name.
 fn collect_single_lets(text: &str, kinds: &[CharKind]) -> BTreeMap<String, String> {
     let bytes = text.as_bytes();
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
@@ -899,7 +899,7 @@ fn collect_single_lets(text: &str, kinds: &[CharKind]) -> BTreeMap<String, Strin
                 i = ne;
                 continue;
             }
-            if word == "LET" && macro_depth == 0 {
+            if word == "LET" {
                 let name_start = skip_ws_and_comments(bytes, kinds, ne);
                 if let Some((vs, ve)) = read_ident(text, kinds, name_start) {
                     let var_upper = text[vs..ve].to_ascii_uppercase();
@@ -914,7 +914,9 @@ fn collect_single_lets(text: &str, kinds: &[CharKind]) -> BTreeMap<String, Strin
                             end += 1;
                         }
                         *counts.entry(var_upper.clone()).or_default() += 1;
-                        values.insert(var_upper, raw.trim().to_string());
+                        if macro_depth == 0 {
+                            values.insert(var_upper, raw.trim().to_string());
+                        }
                         i = end;
                         continue;
                     }
@@ -931,7 +933,9 @@ fn collect_single_lets(text: &str, kinds: &[CharKind]) -> BTreeMap<String, Strin
         if count != 1 {
             continue;
         }
-        let val = &values[&name];
+        let Some(val) = values.get(&name) else {
+            continue;
+        };
         if val.contains('&') || val.contains('%') {
             continue;
         }
@@ -2419,6 +2423,21 @@ run;
     assert_eq!(line6_cl.len(), 1, "concatenation on line 6 must be skipped, only SAFFL='N' seeded: {line6_cl:?}");
     assert!(line6_cl[0].text.contains("'A' || ARMCD = 'TRT'"), "LHS concat must stay untouched: {}", line6_cl[0].text);
     assert!(cl_seeds.iter().all(|s| s.anchor_line != 7 && s.anchor_line != 8), "RHS/IN concat skipped: {cl_seeds:?}");
+
+    for (assignments, expected_count) in [
+        ("%let src=adam.adsl;", 1),
+        ("%macro m; %let src=adam.adsl; %mend;", 0),
+        ("%let src=adam.adsl; %macro m; %let SRC=work.x; %mend;", 0),
+        ("%macro m; %let SRC=work.x; %mend; %let src=adam.adsl;", 0),
+    ] {
+        let program = format!("{assignments}\ndata scratch;\nset &src;\nif ARMCD = 'TRT' then output;\nrun;");
+        let seeds = generate_seeds("scratch.sas", &program, &spec, &catalog);
+        assert_eq!(
+            seeds.iter().filter(|seed| seed.class == "codelist_value").count(),
+            expected_count,
+            "{assignments}: {seeds:?}",
+        );
+    }
 
     for statement in [
         "if ARMCD ^= 'TRT' then output;",

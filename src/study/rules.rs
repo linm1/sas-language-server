@@ -790,4 +790,13 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn checks_a_comparison_that_is_a_select_item() {
+        let specs = specs(&[["ADXX", "DTYPE", "", "DT", "", ""], ["ADXX", "ID", "", "", "", ""]], &[]);
+        for select in ["select", "select distinct", "select unique", "select a.id,"] {
+            let text = format!("proc sql; {select} a.dtype='BAD' as x from adam.adxx a; quit;");
+            assert_eq!(rules(&specs, &text, None), ["SAS041"], "{text}");
+        }
+    }
 }
