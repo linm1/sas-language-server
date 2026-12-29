@@ -390,7 +390,8 @@ impl Parser {
         found
     }
 
-    /// Records the constants that an expression compares with a variable.
+    /// Records the constants that an expression compares with a variable. A comparison that selects records to remove
+    /// is left out. These are `^=`, `~=`, `¬=`, `NE`, `NOT IN` and every comparison inside a negated group.
     fn comparisons(&mut self, tokens: &[&Token]) {
         let before = |index: Option<usize>| {
             index.is_none_or(|index| BEFORE.contains(&tokens[index].text.as_str()) || tokens[index].text == "where")
@@ -400,17 +401,26 @@ impl Parser {
                 AFTER.contains(&token.text.as_str()) || matches!(token.text.as_str(), "union" | "where" | "join")
             })
         };
+        let negates = |index: Option<usize>| {
+            index.is_some_and(|index| matches!(tokens[index].text.as_str(), "not" | "^" | "~" | "¬"))
+        };
         let mut found: Vec<(&Token, &Token)> = Vec::new();
+        // The index at which the last negated group so far ends.
+        let mut negated_end = 0;
         for (index, token) in tokens.iter().enumerate() {
             let previous = index.checked_sub(1);
-            let width = match token.text.as_str() {
+            if token.text == "(" && negates(previous) {
+                negated_end = negated_end.max(closing(tokens, index));
+            }
+            if index < negated_end {
+                continue;
+            }
+            match token.text.as_str() {
+                // The `=` of `¬=`.
                 "=" if previous.is_some_and(|previous| tokens[previous].text == "¬") => continue,
-                "=" | "eq" | "^=" | "~=" | "ne" => 1,
-                "¬" if is(tokens.get(index + 1), "=") => 2,
-                "in" => {
-                    let negated = previous
-                        .is_some_and(|previous| matches!(tokens[previous].text.as_str(), "not" | "^" | "~" | "¬"));
-                    let Some(variable) = index.checked_sub(if negated { 2 } else { 1 }) else { continue };
+                "=" | "eq" => {}
+                "in" if !negates(previous) => {
+                    let Some(variable) = previous else { continue };
                     if !is(tokens.get(index + 1), "(") {
                         continue;
                     }
@@ -428,9 +438,9 @@ impl Parser {
                     continue;
                 }
                 _ => continue,
-            };
-            let (Some(left), Some(right)) = (previous, tokens.get(index + width)) else { continue };
-            if !before(left.checked_sub(1)) || !after(index + width + 1) {
+            }
+            let (Some(left), Some(right)) = (previous, tokens.get(index + 1)) else { continue };
+            if !before(left.checked_sub(1)) || !after(index + 2) {
                 continue;
             }
             let left = tokens[left];
@@ -513,7 +523,10 @@ impl Parser {
             "attrib" if !dynamic(tokens) && !name_list(tokens) => self.attributes(attrib_statement(tokens)),
             "if" => {
                 let then = tokens.iter().position(|token| token.text == "then");
-                self.comparisons(&tokens[..then.unwrap_or(tokens.len())]);
+                // The condition of `then delete` selects records to remove.
+                if !matches!(then.map(|then| &tokens[then + 1..]), Some([action]) if action.text == "delete") {
+                    self.comparisons(&tokens[..then.unwrap_or(tokens.len())]);
+                }
                 if let Some(then) = then {
                     self.step_statement(&tokens[then + 1..]);
                 }
@@ -687,7 +700,26 @@ mod tests {
                     do while (x ne 'u'); end; do until (x in ('v' 2)); end; y = x = 'n';\n\
                     if first.x = 'skip' or a || x = 'skip' or x = 'skip' || b or x in (select 'skip') then;\n\
                     if x = 'date'd or x = y or x in y then; y = x + 'skip'; run;\n";
-        assert_eq!(constants(text), ["w", "o", "u", "v", "n"]);
+        assert_eq!(constants(text), ["w", "o", "v", "n"]);
+    }
+
+    #[test]
+    fn leaves_out_comparisons_that_select_records_to_remove() {
+        let text = "data a; if x ^= 'a' or x ~= 'b' or x ¬= 'c' or x ne 'd' or 'e' ne x then y = 1;\n\
+                    if x not in ('f') or x ^ in ('g') then y = 1;\n\
+                    flag = not (x = 'h') & ^(x in ('i') or (x = 'j')) & ~(x = 'k') & ¬(x = 'l');\n\
+                    if x = 'm' then delete; else if (x in ('n') or missing(x)) then delete;\n\
+                    select; when (x = 'o') if x = 'p' then delete; end; run;\n\
+                    proc sql; select case when ^(index(upcase(a.v), 'U') > 0 or a.v in ('q')) then 'Y' end\n\
+                    from lib.t as a; quit;\n";
+        assert_eq!(constants(text), ["o"]);
+    }
+
+    #[test]
+    fn checks_comparisons_beside_the_ones_that_remove_records() {
+        let text = "data a; flag = not (x = 'a') & x = 'b'; if x = 'c' then y = 'd'; if x = 'e' then do; end;\n\
+                    if (x = 'f') then delete_it = 1; run;\n";
+        assert_eq!(constants(text), ["b", "c", "d", "e", "f"]);
     }
 
     #[test]

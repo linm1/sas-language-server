@@ -43,12 +43,17 @@ pub fn check(workspace: &Workspace, document: &Document, target: Option<&str>, f
     if specs.books.is_empty() {
         return;
     }
+    found.append(&mut findings(&specs, document, target));
+}
+
+/// Returns the findings of a document against workbooks that are already read.
+fn findings(specs: &Specs, document: &Document, target: Option<&str>) -> Vec<Finding> {
     let program = program::read(&document.text);
-    let mut check = Check { specs: &specs, document, found: Vec::new(), seen: HashSet::new() };
+    let mut check = Check { specs, document, found: Vec::new(), seen: HashSet::new() };
     check.references(&program);
     check.constants(&program, target);
     check.data_steps(&program, target);
-    found.append(&mut check.found);
+    check.found
 }
 
 /// Applies the renames to a name in turn.
@@ -118,9 +123,11 @@ impl<'a> Check<'a> {
         datasets.retain(|dataset| names.insert(dataset.name.as_str()));
         for constant in &program.constants {
             let mut listed = false;
+            let mut named = false;
             let mut sources = Vec::new();
             for dataset in &datasets {
                 let Some(variable) = dataset.variable(&constant.variable) else { continue };
+                named |= quotes(variable, &constant.value);
                 if variable.codelists.is_empty() {
                     continue;
                 }
@@ -128,7 +135,7 @@ impl<'a> Check<'a> {
                 listed |=
                     variable.codelists.iter().any(|list| list.codes.iter().any(|code| code.code == constant.value));
             }
-            if !listed && !sources.is_empty() {
+            if !listed && !named && !sources.is_empty() {
                 let variable = constant.variable.to_uppercase();
                 let message =
                     format!("\"{}\" is not in the codelist of {variable} in {}", constant.value, sources.join(", "));
@@ -138,8 +145,17 @@ impl<'a> Check<'a> {
         }
     }
 
-    /// Returns the outputs of each DATA step that are datasets of the study. With a `target`, these are the outputs
-    /// of that name, or else the output of the last DATA step that writes a data set.
+    /// Returns true when an output is a `WORK` data set whose member the program also reads through a spec reference.
+    fn input_copy(&self, program: &Program, output: &Table) -> bool {
+        output.libref == "work"
+            && program
+                .reads
+                .iter()
+                .any(|read| read.table.member == output.member && self.spec_reference(&read.table).is_some())
+    }
+
+    /// Returns the outputs of each DATA step that are targets. With a `target`, these are the outputs of that name, or
+    /// else the output of the last DATA step that writes a data set.
     fn targets<'p>(&self, program: &'p Program, target: Option<&str>) -> Vec<(&'p DataStep, Vec<Target<'p>>)>
     where
         'a: 'p,
@@ -151,6 +167,7 @@ impl<'a> Check<'a> {
                 .filter_map(|output| {
                     let dataset = match dataset {
                         Some(dataset) => dataset,
+                        None if self.input_copy(program, &output.table) => return None,
                         None => specs.dataset(&output.table.member)?.0,
                     };
                     let keep = output.options.keep.as_ref();
@@ -272,6 +289,13 @@ impl<'a> Check<'a> {
     }
 }
 
+/// Returns true when the derivation or mapping text of a variable holds a value in double or single quotation marks.
+fn quotes(variable: &Variable, value: &str) -> bool {
+    let quoted = [format!("\"{value}\""), format!("'{value}'")];
+    let mut texts = [&variable.derivation, &variable.mapping].into_iter().flatten();
+    texts.any(|text| quoted.iter().any(|quoted| text.contains(quoted.as_str())))
+}
+
 fn absent(dataset: &Dataset, name: &str) -> String {
     let variable = name.to_uppercase();
     match dataset.any_variable(name) {
@@ -315,6 +339,101 @@ fn difference(variable: &Variable, value: &Value) -> Option<String> {
         Value::Format(format) => {
             let expected = variable.format.as_deref()?;
             (!format.trim_end_matches('.').eq_ignore_ascii_case(expected)).then(|| format!("{expected}."))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use lsp_types::Url;
+    use rust_xlsxwriter::Workbook as Writer;
+
+    use super::super::{Book, workbook};
+    use super::*;
+    use crate::language::Dialect;
+    use crate::text::Encoding;
+
+    const HEADERS: [&str; 6] = [
+        "Dataset Name",
+        "Variable Name",
+        "Display Format",
+        "Codelist",
+        "Source / Derivation / Comment",
+        "Comments / Mapping instructions",
+    ];
+
+    /// Returns a workbook of the `Variable Metadata` rows, with the codelist `DT` that holds `DERIVED`.
+    fn specs(rows: &[[&str; 6]], librefs: &[&str]) -> Specs {
+        let mut writer = Writer::new();
+        let variables = writer.add_worksheet().set_name("Variable Metadata").unwrap();
+        for (row, cells) in (0u32..).zip(std::iter::once(&HEADERS).chain(rows)) {
+            for (column, value) in (0u16..).zip(cells) {
+                variables.write_string(row, column, *value).unwrap();
+            }
+        }
+        let codes = writer.add_worksheet().set_name("Codelist").unwrap();
+        for (row, cells) in (0u32..).zip([["Codelist Name", "Code"], ["DT", "DERIVED"]]) {
+            for (column, value) in (0u16..).zip(cells) {
+                codes.write_string(row, column, value).unwrap();
+            }
+        }
+        let workbook = Arc::new(workbook::read(&writer.save_to_buffer().unwrap()).unwrap());
+        let librefs = librefs.iter().map(|libref| libref.to_string()).collect();
+        Specs { books: vec![Book { workbook, librefs }], not_checked: Vec::new() }
+    }
+
+    fn rules(specs: &Specs, text: &str, target: Option<&str>) -> Vec<&'static str> {
+        let uri = Url::parse("file:///program.sas").unwrap();
+        let document = Document::new(uri, Dialect::Sas, 0, text.to_string(), Encoding::Utf16);
+        findings(specs, &document, target).iter().map(|finding| finding.rule).collect()
+    }
+
+    #[test]
+    fn a_work_copy_of_an_input_is_not_a_target() {
+        let specs = specs(&[["ADXX", "TRTSDT", "DATE9.", "", "", ""]], &[]);
+        for text in [
+            "data adxx; set analysis.adxx; format trtsdt e8601da.; keep other; run;",
+            "data work.adxx; merge analysis.adxx; format trtsdt e8601da.; run;",
+            "proc sql; create table x as select * from analysis.adxx; quit; data adxx; format trtsdt e8601da.; run;",
+        ] {
+            assert_eq!(rules(&specs, text, None), [""; 0], "{text}");
+        }
+    }
+
+    #[test]
+    fn a_work_data_set_that_is_no_copy_stays_a_target() {
+        let open = specs(&[["ADXX", "TRTSDT", "DATE9.", "", "", ""]], &[]);
+        let limited = specs(&[["ADXX", "TRTSDT", "DATE9.", "", "", ""]], &["adam"]);
+        let copy = "data adxx; set analysis.adxx; format trtsdt e8601da.; run;";
+        assert_eq!(rules(&open, copy, Some("adxx")), ["SAS044"]);
+        assert_eq!(rules(&limited, copy, None), ["SAS044"]);
+        for text in [
+            "data adxx; set work.adxx; format trtsdt e8601da.; run;",
+            "data adxx adam.adxx; set analysis.adxx; format trtsdt e8601da.; run;",
+        ] {
+            assert_eq!(rules(&open, text, None), ["SAS044"], "{text}");
+        }
+    }
+
+    #[test]
+    fn accepts_the_constants_that_the_derivation_or_mapping_text_quotes() {
+        let specs = specs(
+            &[
+                ["ADXX", "DTYPE", "", "DT", "\"ORIGINAL\" if the subject's value; UNQUOTED else", ""],
+                ["ADXX", "DTYPE", "", "DT", "", "'SUM' of the parts"],
+                // A dataset without a codelist for the variable still names values.
+                ["ADYY", "DTYPE", "", "", "\"DOMAIN\"", ""],
+            ],
+            &[],
+        );
+        let text = "data adxx; set adam.adyy; dtype = 'ORIGINAL'; dtype = \"SUM\"; dtype = 'DOMAIN';\n\
+                    dtype = 'DERIVED'; run;";
+        assert_eq!(rules(&specs, text, None), [""; 0]);
+        for value in ["UNQUOTED", "original", "ORIG", "value"] {
+            let text = format!("data adxx; set adam.adyy; dtype = '{value}'; run;");
+            assert_eq!(rules(&specs, &text, None), ["SAS041"], "{value}");
         }
     }
 }

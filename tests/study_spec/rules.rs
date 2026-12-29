@@ -231,18 +231,72 @@ run;
         &[
             ("SAS041", 2, 11, &["PARAMCD"]),
             ("SAS041", 3, 15, &["PARAMCD"]),
-            ("SAS041", 4, 15, &["PARAMCD"]),
-            ("SAS041", 5, 15, &["PARAMCD"]),
-            ("SAS041", 6, 15, &["PARAMCD"]),
-            ("SAS041", 7, 15, &["PARAMCD"]),
             ("SAS041", 8, 25, &["PARAMCD"]),
             ("SAS041", 8, 33, &["PARAMCD"]),
-            ("SAS041", 9, 20, &["PARAMCD"]),
             ("SAS041", 10, 4, &["PARAMCD"]),
             ("SAS041", 11, 11, &["PARAMCD"]),
             ("SAS041", 24, 8, &["FLAG"]),
             ("SAS041", 26, 12, &["FALLBACK"]),
             ("SAS041", 27, 11, &["PARAMCD"]),
+        ],
+    );
+}
+
+#[test]
+fn sas041_accepts_quoted_derivation_and_mapping_values_for_relevant_variables() {
+    let ws = Workspace::with_workbook("quoted-spec-values");
+    ws.write(
+        "mapped.sas",
+        r#"data adxx;
+set clin.dm;
+paramcd = 'DERIVED';
+if paramcd in ("MAPPED", "UNQUOTED", 'MARKA') then output;
+paramcd = 'OTHER';
+run;
+"#,
+    );
+    ws.write("target.sas", "data dm;\nparamcd = 'DERIVED';\nparamcd = 'MAPPED';\nrun;\n");
+    ws.write(
+        "without_read.sas",
+        r#"data adxx;
+paramcd = 'DERIVED';
+paramcd = 'MAPPED';
+run;
+"#,
+    );
+    let (_, report, _) = ws.check(study_settings(), &["mapped.sas", "target.sas", "without_read.sas"]);
+    assert_findings(&report["files"][2], &[("SAS041", 2, 11, &["PARAMCD"]), ("SAS041", 3, 11, &["PARAMCD"])]);
+    assert_findings(&report["files"][0], &[("SAS041", 4, 26, &["PARAMCD"]), ("SAS041", 5, 11, &["PARAMCD"])]);
+    assert_findings(&report["files"][1], &[]);
+}
+
+#[test]
+fn sas041_skips_negated_groups_and_delete_conditions() {
+    let ws = Workspace::with_workbook("exclude-records");
+    ws.write(
+        "exclude.sas",
+        r#"data adxx;
+if not (paramcd = "DROP1") then output;
+if ^(paramcd in ("DROP2")) then output;
+if ~(paramcd = "DROP3") then output;
+if paramcd = "DROP4" then delete;
+if (paramcd in ("DROP5") or "DROP6" = paramcd) then delete;
+/* é😀 */ if paramcd = "BAD1" then output;
+if paramcd in ("BAD2") then paramcd = "BAD3";
+if paramcd = "DROP7" then delete; else paramcd = "BAD4";
+if not (paramcd = "DROP8") and paramcd = "BAD5" then output;
+run;
+"#,
+    );
+    let (_, report, _) = ws.check(study_settings(), &["exclude.sas"]);
+    assert_findings(
+        &report["files"][0],
+        &[
+            ("SAS041", 7, 24, &["PARAMCD"]),
+            ("SAS041", 8, 16, &["PARAMCD"]),
+            ("SAS041", 8, 39, &["PARAMCD"]),
+            ("SAS041", 9, 50, &["PARAMCD"]),
+            ("SAS041", 10, 42, &["PARAMCD"]),
         ],
     );
 }
@@ -406,4 +460,23 @@ run;
             ("SAS044", 12, 13, &["ADXX", "TERM"]),
         ],
     );
+}
+
+#[test]
+fn sas044_skips_work_copies_of_spec_inputs() {
+    let ws = Workspace::with_workbook("work-copies");
+    ws.write(
+        "copied.sas",
+        "data adxx;\nset adam.adxx;\nformat adt e8601da.;\nrun;\n\
+         data WoRk.AdXx;\nset adam.adxx;\nformat adt e8601da.;\nrun;\n",
+    );
+    ws.write("derived.sas", "data adxx;\nset clin.dm;\n/* é😀 */ format adt e8601da.;\nrun;\n");
+    ws.write("permanent.sas", "data output.adxx;\nset adam.adxx;\nformat adt e8601da.;\nrun;\n");
+    ws.write("unlisted.sas", "data work.adxx;\nset staging.adxx;\nformat adt e8601da.;\nrun;\n");
+    let settings = json!({"specWorkbooks": [{"path": "study.xlsx", "librefs": ["adam", "clin"]}]});
+    let (_, report, _) = ws.check(settings, &["copied.sas", "derived.sas", "permanent.sas", "unlisted.sas"]);
+    assert_findings(&report["files"][1], &[("SAS044", 3, 22, &["ADXX", "ADT"])]);
+    assert_findings(&report["files"][2], &[("SAS044", 3, 12, &["ADXX", "ADT"])]);
+    assert_findings(&report["files"][3], &[("SAS044", 3, 12, &["ADXX", "ADT"])]);
+    assert_findings(&report["files"][0], &[]);
 }

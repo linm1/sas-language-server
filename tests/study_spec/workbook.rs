@@ -51,8 +51,8 @@ pub(super) fn study(path: &Path) {
     row(variables, 9, &["adt", "adxx", "", "", "", "*ALL*", "Analysis Date", "integer", "", "date9."]);
     row(variables, 10, &["plain", "adxx", "", "", "", "*ALL*", "Plain Variable", " "]);
     row(variables, 11, &["fallback", "adxx", "", "", "", "*ALL*", "Fallback", "custom", "", "", "Empty"]);
-    row(variables, 12, &["studyid", "dm", "", "", "", "*ALL*", "Study Identifier", "text"]);
-    row(variables, 13, &["paramcd", "dm", "", "", "", "*ALL*", "Source Parameter", "text", "", "", "SourceCodes"]);
+    row(variables, 12, &["studyid", "dm", "", "", "", "*ALL*", "Study Identifier", "text", "", "", "", "Use 'OTHER' as the study identifier."]);
+    row(variables, 13, &["paramcd", "dm", "", "", "", "*ALL*", "Source Parameter", "text", "", "", "SourceCodes", "Derive \"DERIVED\" from synthetic source data.", "Map UNQUOTED to 'MAPPED'."]);
     row(variables, 14, &["qstestcd", "qs", "", "", "", "*ALL*", "Test Code", "text"]);
     row(variables, 15, &["", "VOID", "", "", "", "*ALL*", "Missing variable"]);
     row(variables, 16, &["ORPHAN", " ", "", "", "", "*ALL*", "Missing dataset"]);
