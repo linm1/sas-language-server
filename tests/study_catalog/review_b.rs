@@ -1,6 +1,6 @@
 use std::fs;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::harness::{Mcp, check_json, check_places, finding, finding_tuples, tree};
 use super::standard_catalog;
@@ -82,6 +82,111 @@ fn sas033_checks_required_parameters_after_macro_quoted_apostrophe() {
     assert_eq!(sas033[0]["column"], 1, "{missing}");
     assert_eq!(sas033[0]["severity"], "warning", "{missing}");
     assert!(sas033[0]["message"].as_str().unwrap().to_ascii_uppercase().contains("DATAIN"), "{missing}");
+}
+
+fn validate_mx_test(name: &str, code: &str) -> Value {
+    let catalog = json!({
+        "schema": 1,
+        "macros": [{
+            "name": "mxTest",
+            "parameters": [{"name": "label"}, {"name": "dataIn", "required": true}]
+        }]
+    });
+    let base = tree(name, &[("catalog.json", &catalog.to_string())]);
+    let settings = json!({"macroCatalogs": ["catalog.json"]}).to_string();
+    let mut mcp = Mcp::start(&[&base], Some(&settings));
+    let mut result = mcp.ok("validate_sas", json!({"code": code}));
+    mcp.finish();
+    fs::remove_dir_all(base).unwrap();
+    result["findings"].as_array_mut().unwrap().retain(|finding| finding["rule"] == "SAS033");
+    result
+}
+
+fn assert_no_sas033(name: &str, code: &str) {
+    let result = validate_mx_test(name, code);
+    assert_eq!(finding_tuples(&result["findings"]), [], "{result}");
+}
+
+#[test]
+fn sas033_accepts_required_argument_after_macro_quoted_open_bracket() {
+    assert_no_sas033("macro-quoted-bracket", "%mxTest(label=%str([), dataIn=work.a);");
+}
+
+#[test]
+fn sas033_accepts_required_argument_after_macro_quoted_range() {
+    assert_no_sas033("macro-quoted-range", "%mxTest(label=%str([0, 10%)), dataIn=work.a);");
+}
+
+#[test]
+fn sas033_accepts_required_argument_after_unmatched_close_bracket() {
+    assert_no_sas033("macro-bare-bracket", "%mxTest(label=], dataIn=work.a);");
+}
+
+#[test]
+fn sas033_accepts_required_argument_after_commented_str_with_escaped_paren() {
+    assert_no_sas033("macro-commented-str-paren", "%mxTest(label=%str /*x*/ (a%)b), dataIn=work.a);");
+}
+
+#[test]
+fn sas033_accepts_required_argument_after_commented_str_with_escaped_apostrophe() {
+    assert_no_sas033("macro-commented-str-quote", "%mxTest(label=%str/*c*/(Subject%'s), dataIn=work.a);");
+}
+
+#[test]
+fn sas033_reports_missing_required_argument_after_macro_quoted_bracket() {
+    let result = validate_mx_test("macro-missing-argument-bracket", "%mxTest(label=%str([));");
+    assert_eq!(finding_tuples(&result["findings"]), [finding("SAS033", "warning", 1, 1)], "{result}");
+    assert!(result["findings"][0]["message"].as_str().unwrap().contains("needs a value for dataIn"), "{result}");
+}
+
+fn assert_macro_defaults(name: &str, program: &str, label_default: &str) {
+    let base = tree(name, &[("mxLocal.sas", program)]);
+    let mut mcp = Mcp::start(&[&base], None);
+    let result = mcp.ok("macro_lookup", json!({"name": "mxLocal"}));
+    mcp.finish();
+    fs::remove_dir_all(base).unwrap();
+
+    assert_eq!(result["source"], "workspace", "{result}");
+    assert_eq!(
+        result["parameters"],
+        json!([
+            {"name": "label", "required": false, "positional": false, "default": label_default, "values": null, "description": null},
+            {"name": "dataIn", "required": false, "positional": false, "default": "work.a", "values": null, "description": null}
+        ]),
+        "{result}"
+    );
+}
+
+#[test]
+fn macro_lookup_splits_parameters_after_macro_quoted_open_bracket() {
+    assert_macro_defaults(
+        "lookup-default-bracket",
+        "%macro mxLocal(label=%str([), dataIn=work.a); %mend mxLocal;",
+        "%str([)",
+    );
+}
+
+#[test]
+fn macro_lookup_splits_parameters_after_commented_str_with_escaped_paren() {
+    assert_macro_defaults(
+        "lookup-default-commented-str",
+        "%macro mxLocal(label=%str /*c*/ (a%)b), dataIn=work.a); %mend mxLocal;",
+        "%str /*c*/ (a%)b)",
+    );
+}
+
+#[test]
+fn signature_help_nests_brackets_in_function_arguments() {
+    let program = "data x; y = substr(a[i, j], 2, 1); run;";
+    let base = tree("signature-function-array-index", &[("main.sas", program)]);
+    let mut mcp = Mcp::start(&[&base], None);
+    let subscript = mcp.ok("sas_signature_help", json!({"file": "main.sas", "line": 0, "character": 24}));
+    let second_argument = mcp.ok("sas_signature_help", json!({"file": "main.sas", "line": 0, "character": 28}));
+    mcp.finish();
+    fs::remove_dir_all(base).unwrap();
+
+    assert_eq!(subscript["activeParameter"], 0, "{subscript}");
+    assert_eq!(second_argument["activeParameter"], 1, "{second_argument}");
 }
 
 #[test]

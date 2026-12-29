@@ -5,6 +5,7 @@
 //! The text is read statement by statement from tokens, so that macro code around a statement does not hide it. A part
 //! that holds macro code is left out, except for a data set name whose `%LET` value is known.
 
+mod aliases;
 mod attributes;
 mod comparisons;
 mod macro_code;
@@ -121,6 +122,12 @@ pub struct Constant {
     pub value: String,
     pub start: usize,
     pub end: usize,
+    /// The alias or table name that the variable is written after, as in `alias.V`.
+    pub qualifier: Option<String>,
+    /// The byte at which the variable is written.
+    pub variable_start: usize,
+    /// True when the text does not show which variable of a workbook the name stands for, so no rule checks it.
+    pub unchecked: bool,
 }
 
 #[derive(Debug, Default)]
@@ -256,8 +263,14 @@ fn lets(statements: &[Vec<Token>]) -> HashMap<String, String> {
 struct Parser {
     lets: HashMap<String, String>,
     program: Program,
-    /// The `WHERE=` options of inputs whose `RENAME=` gives their variables other names.
+    /// The `WHERE=` options of the inputs.
     conditions: Vec<InputCondition>,
+    /// The new names that the `RENAME=` options of the inputs of the current step give.
+    new_names: Vec<String>,
+    /// True when a `RENAME=` of an input of the current step does not show its new names.
+    hides_names: bool,
+    /// The index of the first constant of the current step.
+    first_constant: usize,
 }
 
 impl Parser {
@@ -346,7 +359,9 @@ impl Parser {
             }
         }
         if input {
-            self.conditions.extend(condition.and_then(|clause| InputCondition::new(clause, &options)));
+            self.new_names.extend(options.rename.iter().map(|(_, new)| new.clone()));
+            self.hides_names |= options.rename_unknown;
+            self.conditions.extend(condition.map(|clause| InputCondition::new(clause, &options)));
         }
         (options, (close + 1).min(tokens.len()))
     }
@@ -489,8 +504,10 @@ impl Parser {
             if !(read || WRITE_OPTIONS.contains(&token.text.as_str())) || !is(tokens.get(index + 1), "=") {
                 continue;
             }
-            let Some(table) = self.table_at(tokens, index + 2) else { continue };
-            let (options, _) = self.options(tokens, index + 3, true, read);
+            let table = self.table_at(tokens, index + 2);
+            // The names of a RENAME= count also when the text does not show the data set.
+            let (options, _) = self.options(tokens, index + 3, table.is_some(), read);
+            let Some(table) = table else { continue };
             if read {
                 self.program.reads.push(Read { table, options });
             } else {
@@ -505,12 +522,24 @@ fn is_format(text: &str) -> bool {
     text.split_once('.').is_some_and(|(_, decimals)| decimals.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Returns true for the `L`, `R` or `C` of an alignment that is written after a format, as in `put(x, best12.-L)`.
+fn is_alignment(tokens: &[&Token], at: usize) -> bool {
+    at >= 2
+        && matches!(tokens[at].text.as_str(), "l" | "r" | "c")
+        && tokens[at - 1].text == "-"
+        && tokens[at - 1].end == tokens[at].start
+        && is_format(&tokens[at - 2].text)
+        && is(tokens.get(at + 1), ")")
+}
+
 /// Returns the variables of a `WHERE=` expression.
 fn where_variables(tokens: &[&Token]) -> Vec<Name> {
     tokens
         .iter()
         .enumerate()
-        .filter(|(index, token)| !is(tokens.get(index + 1), "(") && !is_format(&token.text))
+        .filter(|&(index, token)| {
+            !is(tokens.get(index + 1), "(") && !is_format(&token.text) && !is_alignment(tokens, index)
+        })
         .filter_map(|(_, token)| {
             // A part that follows a `.` is not a variable.
             let word = token.text.split('.').next().unwrap_or_default();
@@ -526,12 +555,24 @@ fn where_variables(tokens: &[&Token]) -> Vec<Name> {
 /// Reads a SAS program.
 pub fn read(text: &str) -> Program {
     let statements = lex::statements(text);
-    let mut parser = Parser { lets: lets(&statements), program: Program::default(), conditions: Vec::new() };
+    let mut parser = Parser {
+        lets: lets(&statements),
+        program: Program::default(),
+        conditions: Vec::new(),
+        new_names: Vec::new(),
+        hides_names: false,
+        first_constant: 0,
+    };
     let mut mode = Mode::Open;
     let mut procedure = String::new();
     for statement in &statements {
         let statement: Vec<&Token> = statement.iter().collect();
         let (tokens, boundary) = sas_code(&statement);
+        let starts_step =
+            tokens.first().is_some_and(|first| matches!(first.text.as_str(), "data" | "proc" | "quit" | "run"));
+        if boundary || starts_step && !is(tokens.get(1), "=") {
+            parser.end_step();
+        }
         if boundary {
             mode = Mode::Open;
         }
@@ -584,6 +625,7 @@ pub fn read(text: &str) -> Program {
             },
         }
     }
+    parser.end_step();
     for condition in &parser.conditions {
         condition.apply(&mut parser.program);
     }
@@ -720,6 +762,9 @@ mod tests {
             ("input(x, yymmdd10.) > 0", &["x"]),
             ("put(x, comma10.2) = '1' and put(y, date.) = 'a'", &["x", "y"]),
             ("trt01 = 'a' and visit1 = 2", &["trt01", "visit1"]),
+            ("put(adt, best12.-L) = '1' and put(x, 8. -R) = 'a'", &["adt", "x"]),
+            ("put(adt, $char8.-C) = '1'", &["adt"]),
+            ("2. -c > 0 and l = 1", &["c", "l"]),
         ] {
             let program = read(&format!("data a; set clin.dm(where=({expression})); run;"));
             let names: Vec<&str> = program.reads[0].options.variables.iter().map(|name| name.text.as_str()).collect();

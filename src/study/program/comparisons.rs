@@ -119,10 +119,11 @@ impl Parser {
 
     /// Records a constant of a variable that is written as `V` or `alias.V`.
     pub(super) fn constant(&mut self, variable: &Token, constant: &Token) {
-        let variable = match variable.text.split_once('.') {
-            Some((alias, name)) if identifier(alias) && alias != "first" && alias != "last" => name,
+        let variable_start = variable.start;
+        let (qualifier, variable) = match variable.text.split_once('.') {
+            Some((alias, name)) if identifier(alias) && alias != "first" && alias != "last" => (Some(alias), name),
             Some(_) => return,
-            None => &variable.text,
+            None => (None, variable.text.as_str()),
         };
         let Some(value) = literal(constant) else { return };
         let value = value.trim_end();
@@ -132,6 +133,9 @@ impl Parser {
                 value: value.to_string(),
                 start: constant.start,
                 end: constant.end,
+                qualifier: qualifier.map(str::to_string),
+                variable_start,
+                unchecked: false,
             });
         }
     }

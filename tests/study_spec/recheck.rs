@@ -1,5 +1,5 @@
 use rust_xlsxwriter::Workbook;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{ExpectedFinding, Workspace, assert_findings, study_settings};
 
@@ -203,29 +203,34 @@ proc sql; select a.id, a.flag='BAD' as y from clin.dm a; quit;";
 }
 
 fn flag_workbook(name: &str) -> Workspace {
+    workbook(
+        name,
+        &[
+            ["DM", "ID", "text"],
+            ["DM", "FLAG", "text"],
+            ["DM", "LABEL", "text"],
+            ["DM", "COMPRESS", "text"],
+            ["DM", "ADT", "integer"],
+            ["ADX", "FLAG", "text"],
+            ["ADXX", "ID", "text"],
+            ["ADXX", "FLAG", "text"],
+            ["ADXX", "LABEL", "text"],
+        ],
+        &[["FLAG", "A"], ["LABEL", "Other"], ["COMPRESS", "NO"]],
+    )
+}
+
+fn workbook(name: &str, variables: &[[&str; 3]], codelists: &[[&str; 2]]) -> Workspace {
     let ws = Workspace::new(name);
     let mut book = Workbook::new();
-    let variables = book.add_worksheet().set_name("Variable Metadata").unwrap();
-    variables.write_row(0, 0, ["Dataset Name", "Variable Name", "Variable Type"]).unwrap();
-    for (row, fields) in [
-        ["DM", "ID", "text"],
-        ["DM", "FLAG", "text"],
-        ["DM", "LABEL", "text"],
-        ["DM", "COMPRESS", "text"],
-        ["DM", "ADT", "integer"],
-        ["ADX", "FLAG", "text"],
-        ["ADXX", "ID", "text"],
-        ["ADXX", "FLAG", "text"],
-        ["ADXX", "LABEL", "text"],
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        variables.write_row(row as u32 + 1, 0, fields).unwrap();
+    let metadata = book.add_worksheet().set_name("Variable Metadata").unwrap();
+    metadata.write_row(0, 0, ["Dataset Name", "Variable Name", "Variable Type"]).unwrap();
+    for (row, &fields) in variables.iter().enumerate() {
+        metadata.write_row(row as u32 + 1, 0, fields).unwrap();
     }
     let codes = book.add_worksheet().set_name("Codelist").unwrap();
     codes.write_row(0, 0, ["Codelist Name", "Code"]).unwrap();
-    for (row, fields) in [["FLAG", "A"], ["LABEL", "Other"], ["COMPRESS", "NO"]].into_iter().enumerate() {
+    for (row, &fields) in codelists.iter().enumerate() {
         codes.write_row(row as u32 + 1, 0, fields).unwrap();
     }
     book.save(ws.root.join("study.xlsx")).unwrap();
@@ -554,4 +559,148 @@ where also paramcd='BAD';
 run;",
         &[("SAS041", 4, 20, &["PARAMCD"])],
     );
+}
+
+fn assert_rule(mut result: Value, rule: &str, expected: &[ExpectedFinding<'_>]) {
+    result["findings"].as_array_mut().unwrap().retain(|finding| finding["rule"] == rule);
+    assert_findings(&result, expected);
+}
+
+fn validate_codelist(name: &str, code: &str, expected: &[ExpectedFinding<'_>]) {
+    let ws = workbook(
+        name,
+        &[
+            ["DM", "ID", "text"],
+            ["DM", "FLAG", "text"],
+            ["DM", "RESULT", "text"],
+            ["DM", "COMPRESS", "text"],
+            ["ADXX", "COMPRESS", "text"],
+        ],
+        &[["DM.FLAG", "A"], ["DM.COMPRESS", "NO"], ["ADXX.COMPRESS", "NO"]],
+    );
+    let result = ws.mcp(study_settings()).ok("validate_sas", json!({"code": code}));
+    assert_rule(result, "SAS041", expected);
+}
+
+#[test]
+fn sas041_sql_rename_after_drop_does_not_use_dropped_codelist() {
+    validate_codelist(
+        "sql-rename-after-drop",
+        "proc sql; select a.flag from clin.dm(drop=flag rename=(result=flag)) as a where a.flag='B'; quit;",
+        &[],
+    );
+}
+
+#[test]
+fn sas041_data_step_rename_after_drop_does_not_use_dropped_codelist() {
+    validate_codelist(
+        "data-rename-after-drop",
+        "data x; set clin.dm(drop=flag rename=(result=flag)); if flag='B' then y=1; run;",
+        &[],
+    );
+}
+
+#[test]
+fn sas041_sql_rename_swap_does_not_use_codelist_of_new_name() {
+    validate_codelist(
+        "sql-rename-swap",
+        "proc sql; select a.flag from clin.dm(rename=(flag=result result=flag)) as a where a.flag='B'; quit;",
+        &[],
+    );
+}
+
+#[test]
+fn sas041_sql_unrenamed_column_checks_codelist_at_quote() {
+    validate_codelist(
+        "sql-unrenamed-codelist",
+        "proc sql;\nselect a.flag from clin.dm as a where a.flag='B';\nquit;",
+        &[("SAS041", 2, 46, &["FLAG"])],
+    );
+}
+
+#[test]
+fn sas041_create_table_skips_option_group_with_macro_variable() {
+    validate_codelist(
+        "sql-create-table-macro-variable",
+        "%let opts = bufsize=64k; proc sql; create table adxx(&opts compress='YES') as select id from clin.dm; quit;",
+        &[],
+    );
+}
+
+#[test]
+fn sas041_create_view_skips_option_group_with_macro_variable() {
+    validate_codelist(
+        "sql-create-view-macro-variable",
+        "%let opts = bufsize=64k; proc sql; create view work.v(&opts compress='YES') as select id from clin.dm; quit;",
+        &[],
+    );
+}
+
+#[test]
+fn sas041_create_table_skips_option_group_with_macro_call() {
+    validate_codelist(
+        "sql-create-table-macro-call",
+        "proc sql; create table adxx(%dsopts() compress='YES') as select id from clin.dm; quit;",
+        &[],
+    );
+}
+
+fn check_parenthesized_join(name: &str, code: &str) {
+    let ws = workbook(name, &[["DM", "ID", "text"]], &[]);
+    ws.write("query.sas", code);
+    let (_, report, _) = ws.check(study_settings(), &["query.sas"]);
+    assert_rule(report["files"][0].clone(), "SAS040", &[]);
+}
+
+#[test]
+fn sas040_parenthesized_join_does_not_bind_alias_as_library() {
+    check_parenthesized_join(
+        "sql-group-alias",
+        "proc sql; select a.id from (a.scratch as b inner join clin.dm as a on b.id = a.id); quit;",
+    );
+}
+
+#[test]
+fn sas040_parenthesized_join_does_not_bind_table_as_library() {
+    check_parenthesized_join(
+        "sql-group-table",
+        "proc sql; select dm.id from (dm.scratch join clin.dm on scratch.id = dm.id); quit;",
+    );
+}
+
+fn validate_where_format(name: &str, expression: &str) -> Value {
+    let ws = workbook(name, &[["DM", "ADT", "integer"]], &[]);
+    let code = format!("data scratch;\nset clin.dm(where=({expression}));\nrun;");
+    ws.mcp(study_settings()).ok("validate_sas", json!({"code": code}))
+}
+
+#[test]
+fn sas040_where_format_ignores_left_alignment() {
+    let result = validate_where_format("where-format-left", "put(adt, best12.-L) = '1'");
+    assert_rule(result, "SAS040", &[]);
+}
+
+#[test]
+fn sas040_where_format_ignores_left_alignment_after_space() {
+    let result = validate_where_format("where-format-left-space", "put(adt, best12. -L) = '1'");
+    assert_rule(result, "SAS040", &[]);
+}
+
+#[test]
+fn sas040_where_numeric_format_ignores_right_alignment() {
+    let result = validate_where_format("where-format-right", "put(adt, 8.-R) = '1'");
+    assert_rule(result, "SAS040", &[]);
+}
+
+#[test]
+fn sas040_where_numeric_format_ignores_center_alignment() {
+    let result = validate_where_format("where-format-center", "put(adt, 8.-C) = '1'");
+    assert_rule(result, "SAS040", &[]);
+}
+
+#[test]
+fn sas040_where_format_still_checks_put_input_variable() {
+    let mut result = validate_where_format("where-format-unknown-variable", "put(adtx, best12.-L)='1'");
+    result["findings"].as_array_mut().unwrap().retain(|finding| finding["line"] == 2 && finding["column"] == 24);
+    assert_rule(result, "SAS040", &[("SAS040", 2, 24, &["DM", "ADTX"])]);
 }

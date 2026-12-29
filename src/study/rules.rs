@@ -122,7 +122,7 @@ impl<'a> Check<'a> {
         datasets.extend(program.reads.iter().filter_map(|read| self.spec_reference(&read.table)));
         let mut names = HashSet::new();
         datasets.retain(|dataset| names.insert(dataset.name.as_str()));
-        for constant in &program.constants {
+        for constant in program.constants.iter().filter(|constant| !constant.unchecked) {
             let mut listed = false;
             let mut named = false;
             let mut sources = Vec::new();

@@ -1,11 +1,31 @@
-//! The names that the `WHERE=` of an input uses. SAS applies KEEP= and DROP=, then RENAME=, then WHERE= to a data set
-//! that it reads, so a `WHERE=` names the variables as RENAME= names them.
+//! The names that the `RENAME=` options of inputs give. SAS applies KEEP= and DROP=, then RENAME=, then WHERE= to a
+//! data set that it reads, so a `WHERE=` and the statements of the step name the variables as RENAME= names them. A
+//! new name is not the variable of that name in a workbook.
 
 use std::ops::Range;
 
-use super::{Options, Program};
+use super::{Options, Parser, Program};
 
-/// The `WHERE=` of an input that has a `RENAME=` beside it.
+impl Parser {
+    /// Leaves the constants of the step that ends unchecked when their variable is a new name of an input of the step,
+    /// or can be one because a `RENAME=` does not show its names.
+    pub(super) fn end_step(&mut self) {
+        for constant in &mut self.program.constants[self.first_constant..] {
+            let hidden = self.hides_names && constant.qualifier.is_none();
+            constant.unchecked |= hidden || self.new_names.contains(&constant.variable);
+        }
+        self.clear_step();
+    }
+
+    /// Starts a new step without looking at the constants of the current one.
+    pub(super) fn clear_step(&mut self) {
+        self.new_names.clear();
+        self.hides_names = false;
+        self.first_constant = self.program.constants.len();
+    }
+}
+
+/// The `WHERE=` of an input.
 pub(super) struct InputCondition {
     /// The bytes of the expression.
     clause: Range<usize>,
@@ -16,10 +36,9 @@ pub(super) struct InputCondition {
 }
 
 impl InputCondition {
-    /// Returns the condition of the options of an input, or none when they rename nothing.
-    pub(super) fn new(clause: Range<usize>, options: &Options) -> Option<Self> {
-        let renames = options.rename_unknown || !options.rename.is_empty();
-        renames.then(|| Self { clause, rename: options.rename.clone(), unknown: options.rename_unknown })
+    /// Returns the condition of the options of an input.
+    pub(super) fn new(clause: Range<usize>, options: &Options) -> Self {
+        Self { clause, rename: options.rename.clone(), unknown: options.rename_unknown }
     }
 
     /// Replaces a new name with the name that the data set has.
@@ -41,7 +60,9 @@ impl InputCondition {
             return;
         }
         for constant in program.constants.iter_mut().filter(|constant| inside(constant.start)) {
+            // The name that is restored is a variable of the data set.
             self.restore(&mut constant.variable);
+            constant.unchecked = false;
         }
         for name in program.reads.iter_mut().flat_map(|read| &mut read.options.variables) {
             if inside(name.start) {
@@ -99,6 +120,36 @@ mod tests {
                 let text = input.replace("{}", &format!("{rename} where=(newflag='BAD')"));
                 assert_eq!(checked(&text), (vec![], vec![]), "{text}");
             }
+        }
+    }
+
+    /// Returns the variables of the constants that the rules check.
+    fn compared(text: &str) -> Vec<String> {
+        let constants = read(text).constants.into_iter().filter(|constant| !constant.unchecked);
+        constants.map(|constant| constant.variable).collect()
+    }
+
+    #[test]
+    fn leaves_the_new_names_of_an_input_unchecked_in_its_step() {
+        let rename = "rename=(result=flag)";
+        for text in [
+            format!("data a; set clin.dm(drop=flag {rename}); if flag='B'; run;"),
+            format!("data a; if flag='B'; set &ds({rename}); run;"),
+            format!("proc print data=clin.dm({rename}); where flag='B'; run;"),
+            format!("proc print data=&ds({rename}); where flag='B'; run;"),
+            format!("data a; set clin.dm({rename}); where flag='B';"),
+            "data a; set clin.dm(drop=flag rename=(&old=flag)); if flag='B' then x=1; run;".to_string(),
+        ] {
+            assert_eq!(compared(&text), [""; 0], "{text}");
+        }
+        for text in [
+            format!("data a; set clin.dm({rename}); run; data b; set clin.dm; if flag='B'; run;"),
+            format!("proc print data=clin.dm({rename}); proc print data=clin.dm; where flag='B'; run;"),
+            "data a; set clin.ae(rename=(x=y)) clin.dm(where=(flag='B')); run;".to_string(),
+            "data a; set clin.ae(rename=(x=flag)) clin.dm(where=(flag='B')); run;".to_string(),
+            "data a; set clin.ae(rename=(&o=n)) clin.dm(where=(flag='B')); run;".to_string(),
+        ] {
+            assert_eq!(compared(&text), ["flag"], "{text}");
         }
     }
 

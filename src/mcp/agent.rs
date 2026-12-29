@@ -19,7 +19,7 @@ use crate::diagnostics::{self, Finding};
 use crate::document::Document;
 use crate::language::Dialect;
 use crate::roots::{self, Roots};
-use crate::signature;
+use crate::signature::{self, Syntax};
 use crate::spec::{self, data};
 use crate::study::{self, Catalogs, Specs, tools::ListedMacro, tools::ListedParameter};
 use crate::text::{Encoding, LineIndex};
@@ -577,7 +577,7 @@ fn inside(document: &Document, (start, end): (usize, usize), findings: Vec<Findi
 /// Returns the parameters of a `%MACRO` statement, which the detail of a definition holds as `%name(a,b=1)`.
 fn declared_parameters(detail: &str) -> Vec<ListedParameter> {
     let Some((_, list)) = detail.split_once('(') else { return Vec::new() };
-    signature::parameter_list(list)
+    signature::parameter_list(list, Syntax::Macro)
         .into_iter()
         .map(|parameter| {
             let (name, default) = match parameter.split_once('=') {

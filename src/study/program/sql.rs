@@ -1,10 +1,10 @@
 //! The queries of PROC SQL, their table aliases, their `alias.column` names and the constants of their select lists.
 
-use std::collections::HashMap;
 use std::ops::Range;
 
+use super::aliases::{Aliases, Renames, Scope, resolve, unchecked_constants};
 use super::macro_code::{after_name, attached, holds_macro_code, is_call, skipped_clauses};
-use super::{Column, Name, Parser, Read, Table, after_group, closing, identifier, is, is_macro_code, quoted};
+use super::{Column, Name, Parser, Read, after_group, closing, identifier, is, is_macro_code, quoted};
 use crate::diagnostics::semantic::lex::Token;
 
 /// The keywords that can follow a table of PROC SQL, so they are not its alias.
@@ -119,35 +119,10 @@ fn option_assignments(tokens: &[&Token], tables: &[usize]) -> Vec<usize> {
     found
 }
 
-/// What the aliases of one query stand for.
-#[derive(Default)]
-struct Aliases {
-    /// The table of each alias, or none for a subquery or an alias that is bound twice.
-    bound: HashMap<String, Option<Table>>,
-    /// The bytes at which the table names of FROM and JOIN start.
-    places: Vec<usize>,
-    /// The old and new names of the `RENAME=` options of each alias.
-    renamed: HashMap<String, Vec<String>>,
-}
-
-impl Aliases {
-    fn bind(&mut self, alias: &str, table: Option<Table>, renamed: &[String]) {
-        self.renamed.entry(alias.to_string()).or_default().extend_from_slice(renamed);
-        self.bound
-            .entry(alias.to_string())
-            .and_modify(|known| {
-                if *known != table {
-                    *known = None;
-                }
-            })
-            .or_insert(table);
-    }
-}
-
 /// A query without the queries inside it.
-struct Block<'a> {
-    parent: Option<usize>,
-    tokens: Vec<&'a Token>,
+pub(super) struct Block<'a> {
+    pub(super) parent: Option<usize>,
+    pub(super) tokens: Vec<&'a Token>,
 }
 
 /// Returns true when a part of a name starts with `&` or `%` and holds macro code.
@@ -169,6 +144,22 @@ fn glued_name(tokens: &[&Token], mut at: usize) -> (usize, bool) {
             return (at, named);
         }
     }
+}
+
+/// Returns the bytes of the parentheses before the AS or LIKE of CREATE TABLE and CREATE VIEW that hold macro code,
+/// such as the data set options of the table.
+fn created_groups(tokens: &[&Token]) -> Vec<Range<usize>> {
+    let creates = is(tokens.first(), "create") && (is(tokens.get(1), "table") || is(tokens.get(1), "view"));
+    let mut found = Vec::new();
+    let mut at = 2;
+    while creates && at < tokens.len() && !matches!(tokens[at].text.as_str(), "as" | "like") {
+        let next = after_group(tokens, at);
+        if next > at && holds_macro_code(&tokens[at..next]) {
+            found.push(tokens[at].start..tokens[next - 1].end);
+        }
+        at = next.max(at + 1);
+    }
+    found
 }
 
 /// Splits a statement into its queries. A subquery leaves its parentheses in the outer query.
@@ -235,19 +226,24 @@ impl Parser {
         let table_names: Vec<usize> = aliases.iter().flat_map(|query| query.places.iter().copied()).collect();
         if tokens.first().is_some_and(|first| COMPARING.contains(&first.text.as_str())) {
             let compare_nothing = [assignments(tokens), option_assignments(tokens, &table_names)].concat();
+            let first_constant = self.program.constants.len();
             self.comparisons(tokens, &compare_nothing);
+            unchecked_constants(&mut self.program.constants[first_constant..], &blocks, &aliases);
         }
         for (index, block) in blocks.iter().enumerate() {
             self.columns(index, block, &blocks, &aliases);
             self.selected_constants(&block.tokens);
         }
-        let skipped = match tokens {
+        let mut skipped: Vec<Range<usize>> = match tokens {
             [first, .., last] if self.changes_by_macro(tokens, &table_names) => {
                 std::iter::once(first.start..last.end).collect()
             }
             _ => skipped_clauses(tokens, &table_names),
         };
+        skipped.extend(created_groups(tokens));
         self.leave_out(&skipped, first_read);
+        // The aliases of the queries decide the new names of a statement of PROC SQL.
+        self.clear_step();
     }
 
     /// Returns true when an UPDATE, INSERT or ALTER statement holds macro code, which leaves the whole statement
@@ -284,24 +280,42 @@ impl Parser {
                 continue;
             }
             let mut at = index + 1;
+            // The index after the outermost join in parentheses that the list of tables has entered.
+            let mut group_end = None;
             while at < tokens.len() {
                 let mut table = None;
                 let mut renamed = Vec::new();
                 // True when the text does not show the new names of `RENAME=`.
                 let mut hidden = false;
                 if tokens[at].text == "(" {
-                    at = after_group(tokens, at);
+                    // A subquery leaves only its parentheses in a query. The aliases of any other group are not
+                    // resolved.
+                    aliases.opaque |= !is(tokens.get(at + 1), ")");
+                    let end = after_group(tokens, at);
+                    if tokens[at..end].iter().any(|token| token.text == "join") {
+                        // The first table of a join in parentheses is still read for the names of its options.
+                        group_end.get_or_insert(end);
+                        at += 1;
+                        continue;
+                    }
+                    at = end;
                 } else if attached(tokens, at) {
                     aliases.places.push(tokens[at].start);
                     at = after_name(tokens, at);
                 } else {
                     table = self.table(tokens[at]);
                     if table.is_none() {
-                        break;
+                        aliases.partial = true;
+                        // The tables that follow a join in parentheses are read also when its first table is not.
+                        let Some(end) = group_end.take().filter(|&end| from && is(tokens.get(end), ",")) else { break };
+                        at = end + 1;
+                        continue;
                     }
                     aliases.places.push(tokens[at].start);
                     let (options, next) = self.options(tokens, at + 1, false, true);
                     at = next;
+                    aliases.new_names.extend(options.rename.iter().map(|(_, new)| new.clone()));
+                    aliases.hides_names |= options.rename_unknown;
                     renamed = options.rename.iter().flat_map(|(old, new)| [old.clone(), new.clone()]).collect();
                     hidden = options.rename_unknown;
                     if let Some(table) = table.clone() {
@@ -310,6 +324,7 @@ impl Parser {
                 }
                 // What the alias stands for. Its columns are unknown when the new names are.
                 let bound = table.clone().filter(|_| !hidden);
+                let renamed = Renames { names: renamed, hidden };
                 let explicit = is(tokens.get(at), "as");
                 at += usize::from(explicit);
                 let word = tokens.get(at).filter(|token| !NOT_ALIAS.contains(&token.text.as_str()));
@@ -334,7 +349,8 @@ impl Parser {
                     }
                 }
                 if !(from && is(tokens.get(at), ",")) {
-                    break;
+                    let Some(end) = group_end.take().filter(|&end| from && is(tokens.get(end), ",")) else { break };
+                    at = end;
                 }
                 at += 1;
             }
@@ -354,19 +370,11 @@ impl Parser {
             {
                 continue;
             }
-            let mut query = Some(index);
-            while let Some(current) = query {
-                if let Some(bound) = aliases[current].bound.get(alias) {
-                    let renamed = aliases[current].renamed.get(alias);
-                    let renames = renamed.is_some_and(|names| names.iter().any(|name| name == column));
-                    if let Some(table) = bound.as_ref().filter(|_| !renames) {
-                        let start = token.start + alias.len() + 1;
-                        let name = Name { text: column.to_string(), start, end: token.end };
-                        self.program.columns.push(Column { table: table.clone(), name });
-                    }
-                    break;
-                }
-                query = blocks[current].parent;
+            let Scope::Found(names) = resolve(alias, index, blocks, aliases) else { continue };
+            if let Some(table) = names.table(alias).filter(|_| !names.renames(alias, column)) {
+                let start = token.start + alias.len() + 1;
+                let name = Name { text: column.to_string(), start, end: token.end };
+                self.program.columns.push(Column { table: table.clone(), name });
             }
         }
     }
@@ -604,6 +612,91 @@ mod tests {
         }
         let query = "select a.renamed, a.other from adam.adx(rename=(flag=renamed)) a";
         assert_eq!(columns(query), ["adam.adx.other"]);
+    }
+
+    /// Returns the variables of the constants that the rules check in a query.
+    fn compared(query: &str) -> Vec<String> {
+        let program = read(&format!("proc sql; {query}; quit;"));
+        let constants = program.constants.into_iter().filter(|constant| !constant.unchecked);
+        constants.map(|constant| constant.variable).collect()
+    }
+
+    #[test]
+    fn leaves_the_names_of_a_renamed_alias_unchecked() {
+        for query in [
+            "select * from clin.dm(drop=flag rename=(result=flag)) a where a.flag='B'",
+            "select * from clin.dm(rename=(flag=result result=flag)) a where a.flag='B'",
+            "select * from clin.dm(rename=(result=flag)) a where a.result='B'",
+            "select * from clin.dm(rename=(result=flag)) where flag='B'",
+            "select * from clin.dm(rename=(&o=flag)) a where a.flag='B'",
+            "select * from clin.dm(rename=(result=flag)) a where exists (select 1 from clin.ae b where flag='B')",
+            "select * from clin.dm(rename=(&o=flag)) where flag='B'",
+            "select * from (select flag from clin.dm(drop=flag rename=(result=flag))) s where s.flag='B'",
+            "select * from (select flag from clin.dm(rename=(result=flag))) where flag='B'",
+            "select * from (select * from clin.dm(rename=(&o=flag))) s where s.flag='B'",
+        ] {
+            assert_eq!(compared(query), [""; 0], "{query}");
+        }
+        for query in [
+            "select * from clin.dm(rename=(result=other)) a, clin.ae b where b.flag='B'",
+            "select * from clin.dm(rename=(result=flag)) a, clin.ae b where b.flag='B'",
+            "select 'B' as flag from clin.dm(rename=(result=flag))",
+            "select * from clin.dm(rename=(result=flag) where=(flag='B')) a, clin.ae b",
+            "create table adxx as select * from &lib..x a where a.flag='B'",
+            "select * from clin.ae b where b.flag='B' and x in (select y from clin.dm(rename=(result=flag)))",
+        ] {
+            assert_eq!(compared(query).len(), 1, "{query}");
+        }
+    }
+
+    #[test]
+    fn gives_no_alias_name_of_a_query_that_joins_in_parentheses() {
+        for query in [
+            "select a.id from (a.scratch as b inner join clin.dm as a on b.id = a.id)",
+            "select a.id from (dm.scratch join clin.dm on scratch.id = dm.id)",
+            "select a.id from clin.ae c, (clin.ae b join clin.dm a on b.id = a.id) where a.flag='B'",
+            "select c.x from clin.ae c join (clin.ae b join clin.dm a on b.id = a.id) on c.x=a.x",
+            "select 1 from (clin.ae b join clin.dm a on b.id = a.id) where exists (select a.y from clin.ex e)",
+            "select a.id from ((clin.ae b join clin.ex c on b.id = c.id) join clin.dm a on b.id = a.id)",
+            "select a.id from (clin.dm(rename=(result=flag)) a join clin.ae b on b.id = a.id) where flag='B'",
+        ] {
+            assert_eq!(columns(query), [""; 0], "{query}");
+            assert_eq!(compared(query), [""; 0], "{query}");
+        }
+        let query = "select 1 from (clin.ae b join clin.dm a on b.id = a.id) where flag='B' and exists \
+                     (select e.y from clin.ex e)";
+        assert_eq!((columns(query), compared(query)), (vec!["clin.ex.y".to_string()], vec!["flag".to_string()]));
+    }
+
+    #[test]
+    fn reads_the_tables_that_follow_a_join_in_parentheses() {
+        for first in ["clin.ae b", "&lib..ae b", "(clin.ae b join clin.vs v on b.id=v.id)"] {
+            let from = format!("({first} join clin.dm a on b.id=a.id), clin.ex(compress='YES') c");
+            for from in [from.clone(), format!("clin.lb l, {from}, clin.mh m")] {
+                let program = read(&format!("proc sql; select * from {from}; quit;"));
+                assert!(program.reads.iter().any(|read| read.table.member == "ex"), "{from}");
+                assert!(program.constants.is_empty(), "{from}");
+            }
+        }
+    }
+
+    #[test]
+    fn gives_no_alias_column_of_a_group_without_a_join() {
+        let query = "select 1 from clin.dm a where exists (select a.typo from (work.x a))";
+        assert_eq!(columns(query), [""; 0]);
+    }
+
+    #[test]
+    fn skips_the_group_after_a_created_name_that_holds_macro_code() {
+        for create in [
+            "create table adxx(&opts compress='YES') as",
+            "create view work.v(&opts compress='YES') as",
+            "create table adxx(%dsopts() compress='YES') as",
+            "create table adxx%sfx()(&opts compress='YES') as",
+        ] {
+            let query = format!("{create} select id from clin.dm where flag='B'");
+            assert_eq!(compared(&query), ["flag"], "{query}");
+        }
     }
 
     #[test]

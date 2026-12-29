@@ -1,5 +1,7 @@
 //! Signature help for functions, CALL routines, macro functions and macros.
 
+use std::ops::Range;
+
 use lsp_types::{Documentation, ParameterInformation, ParameterLabel, Position, SignatureHelp, SignatureInformation};
 use tree_sitter::Node;
 
@@ -13,7 +15,8 @@ use crate::workspace::Workspace;
 pub fn signature_help(workspace: &Workspace, document: &Document, position: Position) -> Option<SignatureHelp> {
     let offset = document.offset(position);
     let (name, open, kind) = enclosing_call(document, offset)?;
-    let arguments = split_arguments(&document.text[open..offset]);
+    let typed = &document.text[open..offset];
+    let arguments = if kind == CallKind::Macro { split_macro_arguments(typed) } else { split_arguments(typed) };
     let (label, parameters, description) = if kind == CallKind::Macro {
         user_macro(workspace, &name)
             .or_else(|| builtin(builtins::macro_function(&format!("%{name}"))?))
@@ -122,7 +125,7 @@ fn user_macro(workspace: &Workspace, name: &str) -> Option<Signature> {
     let definition = user_definition(workspace, SymbolKind::Macro, name)?;
     let detail = definition.detail.clone()?;
     let parameters = match detail.find('(') {
-        Some(open) => parameter_list(&detail[open + 1..]),
+        Some(open) => parameter_list(&detail[open + 1..], Syntax::Macro),
         None => Vec::new(),
     };
     Some((detail, parameters, definition.documentation.clone()))
@@ -142,25 +145,14 @@ fn user_function(workspace: &Workspace, name: &str) -> Option<Signature> {
     let definition = user_definition(workspace, SymbolKind::Function, name)?;
     let detail = definition.detail.clone()?;
     let open = detail.find('(')?;
-    Some((detail.clone(), parameter_list(&detail[open + 1..]), definition.documentation.clone()))
+    let parameters = parameter_list(&detail[open + 1..], Syntax::Function);
+    Some((detail.clone(), parameters, definition.documentation.clone()))
 }
 
 /// Returns the parameters of a parameter list that starts after its opening parenthesis, up to the closing one.
-pub(crate) fn parameter_list(text: &str) -> Vec<String> {
-    let mut depth = 0i32;
-    let mut end = text.len();
-    for (index, character) in text.char_indices() {
-        match character {
-            '(' => depth += 1,
-            ')' if depth == 0 => {
-                end = index;
-                break;
-            }
-            ')' => depth -= 1,
-            _ => {}
-        }
-    }
-    split_arguments(&text[..end])
+pub(crate) fn parameter_list(text: &str, syntax: Syntax) -> Vec<String> {
+    let end = scan_arguments(text, syntax).end;
+    split(&text[..end], syntax)
         .into_iter()
         .map(|parameter| parameter.trim().to_string())
         .filter(|parameter| !parameter.is_empty())
@@ -214,47 +206,102 @@ pub(crate) fn starts_with_escape(text: &str) -> bool {
     matches!(text.as_bytes(), [b'%', b'\'' | b'"' | b'(' | b')' | b'%', ..])
 }
 
-/// Splits an argument text at the commas that are not inside nested parentheses or quotes. In the argument of `%STR` or
-/// `%NRSTR`, a quotation mark or parenthesis that `%` quotes outside quotes neither opens nor closes them. The result
-/// has one more element than the text has such commas.
-pub(crate) fn split_arguments(text: &str) -> Vec<&str> {
-    let mut depth = 0i32;
+/// The rules by which an argument text is read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Syntax {
+    /// The arguments of a function or CALL routine and the header of an FCMP function, in which brackets and braces
+    /// nest as parentheses do.
+    Function,
+    /// The arguments of a macro call and the parameters of a `%MACRO` statement, in which only parentheses nest.
+    Macro,
+}
+
+/// Where the parts of an argument text stand.
+pub(crate) struct ArgumentList {
+    /// The byte of the parenthesis that closes the list, or the length of the text.
+    pub end: usize,
+    /// The bytes of the commas that separate the arguments.
+    commas: Vec<usize>,
+    /// The bytes of the comments before the end.
+    pub comments: Vec<Range<usize>>,
+}
+
+/// Reads an argument text that starts after its opening parenthesis. Parentheses, commas and quotation marks inside
+/// quotes or comments are text. In the argument of `%STR` or `%NRSTR`, a quotation mark or parenthesis that `%` quotes
+/// outside quotes neither opens nor closes anything.
+pub(crate) fn scan_arguments(text: &str, syntax: Syntax) -> ArgumentList {
+    let brackets = syntax == Syntax::Function;
+    let mut list = ArgumentList { end: text.len(), commas: Vec::new(), comments: Vec::new() };
+    let mut depth = 0usize;
     let mut quote: Option<char> = None;
-    let mut pieces = Vec::new();
-    let mut start = 0;
     // The depth inside the parentheses of the `%STR` or `%NRSTR` that the character is in.
     let mut quoting = None;
-    let mut characters = text.char_indices();
-    while let Some((index, character)) = characters.next() {
+    // The end of the last character that is no white space and is in no comment.
+    let mut written = 0;
+    let mut at = 0;
+    while let Some(character) = text[at..].chars().next() {
+        let mut next = at + character.len_utf8();
         match (quote, character) {
             (Some(open), _) if character == open => quote = None,
             (Some(_), _) => {}
-            (None, '%') if quoting.is_some() && starts_with_escape(&text[index..]) => {
-                characters.next();
-            }
+            (None, '%') if quoting.is_some() && starts_with_escape(&text[at..]) => next += 1,
             (None, '\'' | '"') => quote = Some(character),
-            (None, '(' | '[' | '{') => {
-                depth += 1;
-                quoting = quoting.or_else(|| (character == '(' && opens_quoting(&text[..index])).then_some(depth));
+            (None, '/') if text[at..].starts_with("/*") => {
+                next = text[at + 2..].find("*/").map_or(text.len(), |end| at + end + 4);
+                list.comments.push(at..next);
+                at = next;
+                continue;
             }
-            (None, ')' | ']' | '}') => {
-                depth -= 1;
+            (None, '(' | '[' | '{') if character == '(' || brackets => {
+                depth += 1;
+                let opens = character == '(' && opens_quoting(&text[..written]);
+                quoting = quoting.or_else(|| opens.then_some(depth));
+            }
+            (None, ')') if depth == 0 => {
+                list.end = at;
+                break;
+            }
+            (None, ')' | ']' | '}') if character == ')' || brackets => {
+                depth = depth.saturating_sub(1);
                 quoting = quoting.filter(|&group| depth >= group);
             }
-            (None, ',') if depth == 0 => {
-                pieces.push(&text[start..index]);
-                start = index + 1;
-            }
+            (None, ',') if depth == 0 => list.commas.push(at),
             _ => {}
         }
+        if !character.is_whitespace() {
+            written = next;
+        }
+        at = next;
+    }
+    list
+}
+
+/// Splits a text at the commas that separate its arguments. The result has one more element than the text has such
+/// commas.
+fn split(text: &str, syntax: Syntax) -> Vec<&str> {
+    let mut start = 0;
+    let mut pieces = Vec::new();
+    for comma in scan_arguments(text, syntax).commas {
+        pieces.push(&text[start..comma]);
+        start = comma + 1;
     }
     pieces.push(&text[start..]);
     pieces
 }
 
+/// Splits the argument text of a function call.
+pub(crate) fn split_arguments(text: &str) -> Vec<&str> {
+    split(text, Syntax::Function)
+}
+
+/// Splits the argument text of a macro call.
+pub(crate) fn split_macro_arguments(text: &str) -> Vec<&str> {
+    split(text, Syntax::Macro)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{signature_help, split_arguments};
+    use super::{Syntax, parameter_list, signature_help, split_arguments, split_macro_arguments};
     use crate::document::Document;
     use crate::language::Dialect;
     use crate::text::Encoding;
@@ -281,6 +328,24 @@ mod tests {
     #[test]
     fn splits_at_top_level_commas() {
         assert_eq!(split_arguments("a, f(b, c), 'x,y', ").len(), 4);
+    }
+
+    #[test]
+    fn nests_brackets_and_braces_only_outside_macro_code() {
+        for text in ["a[i, j], b", "a{i, j}, b"] {
+            assert_eq!(split_arguments(text).len(), 2, "{text}");
+            assert_eq!(split_macro_arguments(text).len(), 3, "{text}");
+        }
+        for text in ["label=%str([), x=1", "label=], x=1", "a=%str([0, 10%)), b", "%str /*(*/ (a%)b), c"] {
+            assert_eq!(split_macro_arguments(text).len(), 2, "{text}");
+        }
+        assert_eq!(split_macro_arguments("a /* , ' */, b").len(), 2);
+    }
+
+    #[test]
+    fn ends_a_parameter_list_at_its_own_parenthesis() {
+        let parameters = parameter_list("a=%str(x%)y), b=')' /* ) */) tail", Syntax::Macro);
+        assert_eq!(parameters, ["a=%str(x%)y)", "b=')' /* ) */"]);
     }
 
     #[test]

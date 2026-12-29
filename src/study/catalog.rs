@@ -9,7 +9,7 @@ use serde::Deserialize;
 use super::program::{is_macro_code, starts_with_trigger};
 use crate::analysis::MacroCall;
 use crate::diagnostics::Finding;
-use crate::signature::{opens_quoting, split_arguments, starts_with_escape};
+use crate::signature::{Syntax, scan_arguments, split_macro_arguments};
 
 /// The only value of `schema` that is read.
 const SCHEMA: u64 = 1;
@@ -157,41 +157,15 @@ fn arguments(text: &str, name_end: usize) -> String {
         after = comment.find("*/").map_or("", |end| comment[end + 2..].trim_start());
     }
     let Some(inside) = after.strip_prefix('(') else { return String::new() };
+    let list = scan_arguments(inside, Syntax::Macro);
     let mut found = String::new();
-    let mut depth = 0usize;
-    let mut quote = None;
-    // The depth inside the parentheses of the `%STR` or `%NRSTR` that the character is in.
-    let mut quoting = None;
-    let mut characters = inside.char_indices();
-    while let Some((at, character)) = characters.next() {
-        match (quote, character) {
-            (Some(open), _) if character == open => quote = None,
-            (Some(_), _) => {}
-            (None, '%') if quoting.is_some() && starts_with_escape(&inside[at..]) => {
-                found.push(character);
-                found.extend(characters.next().map(|(_, quoted)| quoted));
-                continue;
-            }
-            (None, '\'' | '"') => quote = Some(character),
-            (None, '/') if inside[at..].starts_with("/*") => {
-                let end = inside[at + 2..].find("*/").map_or(inside.len(), |end| at + end + 4);
-                while characters.as_str().len() > inside.len() - end && characters.next().is_some() {}
-                found.push(' ');
-                continue;
-            }
-            (None, '(') => {
-                depth += 1;
-                quoting = quoting.or_else(|| opens_quoting(&inside[..at]).then_some(depth));
-            }
-            (None, ')') if depth == 0 => break,
-            (None, ')') => {
-                depth -= 1;
-                quoting = quoting.filter(|&group| depth >= group);
-            }
-            _ => {}
-        }
-        found.push(character);
+    let mut at = 0;
+    for comment in list.comments {
+        found.push_str(&inside[at..comment.start]);
+        found.push(' ');
+        at = comment.end;
     }
+    found.push_str(&inside[at..list.end]);
     found
 }
 
@@ -245,7 +219,7 @@ pub fn check_call(text: &str, call: &Call, entry: &CatalogMacro, found: &mut Vec
         }
     }
     let written = arguments(text, call.name_end);
-    let written: Vec<&str> = split_arguments(&written).into_iter().map(str::trim).collect();
+    let written: Vec<&str> = split_macro_arguments(&written).into_iter().map(str::trim).collect();
     if written.iter().any(|argument| expands(argument)) {
         return;
     }
@@ -326,5 +300,9 @@ mod tests {
         assert_eq!(rules("%mxTest(label=%str(Subject%'s Value))"), 1);
         assert_eq!(rules("%mxTest(label=n (%), dataIn=work.a)"), 0);
         assert_eq!(rules("%mxTest(label=%bquote(50%), dataIn=work.a)"), 0);
+        for label in ["%str([)", "%str([0, 10%))", "]", "%str /*x*/ (a%)b)", "%str/*c*/(Subject%'s)"] {
+            assert_eq!(rules(&format!("%mxTest(label={label}, dataIn=work.a)")), 0, "{label}");
+            assert_eq!(rules(&format!("%mxTest(label={label})")), 1, "{label}");
+        }
     }
 }
