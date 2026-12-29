@@ -19,6 +19,7 @@ path = "src/main.rs"
 path = "src/lib.rs"
 
 [dependencies]
+calamine = { version = "0.32", default-features = false }
 crossbeam-channel = "0.5"
 lsp-server = "0.7"
 lsp-types = "0.95"
@@ -34,3 +35,6 @@ tree-sitter-sas-lang = "0.1.0"
 # tests parse at release speed.
 [profile.dev.package."*"]
 opt-level = 2
+
+[dev-dependencies]
+rust_xlsxwriter = { version = "0.92", default-features = false }
