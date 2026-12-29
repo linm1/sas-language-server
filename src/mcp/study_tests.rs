@@ -244,3 +244,30 @@ fn describes_codelists_and_methods_and_checks_the_steps_of_a_dataset() {
     assert_eq!(wrong, "Invalid arguments: `spec` must be a string or an array of strings.");
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn checks_a_scaffold_whose_labels_hold_a_percent_or_ampersand_without_a_trigger() {
+    let root = root("labels");
+    let mut book = Workbook::new();
+    let variables = book.add_worksheet().set_name("Variable Metadata").unwrap();
+    fill(
+        variables,
+        &[
+            &["Dataset Name", "Variable Name", "Variable Label", "Variable Type", "Length"],
+            &["adx", "pchg", "Change (%)", "float", "8"],
+            &["adx", "term", "Signs & Symptoms", "text", "20"],
+        ],
+    );
+    book.save(root.join("labels.xlsx")).unwrap();
+    let mut session = session(&root, json!({ "specWorkbooks": ["labels.xlsx"] }));
+    let code = call(&mut session, "scaffold_dataset", json!({ "dataset": "adx" })).unwrap()["code"].clone();
+    let code = code.as_str().unwrap();
+    let checked = call(&mut session, "validate_sas", json!({ "code": code })).unwrap();
+    assert!(rules(&checked).is_empty(), "{code}\n{checked}");
+    for label in ["Change (%)", "Signs & Symptoms"] {
+        let changed = code.replace(label, "Other");
+        let checked = call(&mut session, "validate_sas", json!({ "code": changed })).unwrap();
+        assert_eq!(rules(&checked), ["SAS044"], "{changed}");
+    }
+    fs::remove_dir_all(root).unwrap();
+}

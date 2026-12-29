@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use super::macro_code::{after_name, attached, holds_macro_code, skipped_clauses};
-use super::{Column, Name, Parser, Read, Table, after_group, closing, identifier, is, quoted};
+use super::macro_code::{after_name, attached, holds_macro_code, is_call, skipped_clauses};
+use super::{Column, Name, Parser, Read, Table, after_group, closing, identifier, is, is_macro_code, quoted};
 use crate::diagnostics::semantic::lex::Token;
 
 /// The keywords that can follow a table of PROC SQL, so they are not its alias.
@@ -56,16 +56,21 @@ struct Block<'a> {
     tokens: Vec<&'a Token>,
 }
 
+/// Returns true when a part of a name starts with `&` or `%` and holds macro code.
+fn macro_part(text: &str) -> bool {
+    text.starts_with(['&', '%']) && is_macro_code(text)
+}
+
 /// Returns the index after the parts that start at `at` and are written without white space, with the arguments of
 /// their macro calls. The second value is true when a part outside those arguments is no macro code.
 fn glued_name(tokens: &[&Token], mut at: usize) -> (usize, bool) {
     let mut named = false;
     loop {
-        named |= !tokens[at].text.starts_with(['&', '%']);
+        named |= !macro_part(&tokens[at].text);
         at = after_group(tokens, at + 1);
-        let joined = tokens.get(at).is_some_and(|next| {
-            next.start == tokens[at - 1].end && (identifier(&next.text) || next.text.starts_with(['&', '%']))
-        });
+        let joined = tokens
+            .get(at)
+            .is_some_and(|next| next.start == tokens[at - 1].end && (identifier(&next.text) || macro_part(&next.text)));
         if !joined {
             return (at, named);
         }
@@ -127,7 +132,7 @@ impl Parser {
         // before it.
         if creates_table || starts("create", "view") || starts("insert", "into") {
             let mut at = 2;
-            while tokens.get(at).is_some_and(|token| token.text.starts_with('%')) {
+            while tokens.get(at).is_some_and(|token| is_call(&token.text)) {
                 at = after_group(tokens, at + 1);
             }
             if let (Some(token), Some(first)) = (tokens.get(at), aliases.first_mut()) {
@@ -330,7 +335,9 @@ mod tests {
 
     #[test]
     fn leaves_an_alias_that_macro_code_writes_or_completes_unknown() {
-        for alias in ["as a%str(_source)", "a%str(_source)", "as %prefix()a", "%prefix()a", "as a&n", "a&n"] {
+        for alias in
+            ["as a%str(_source)", "a%str(_source)", "as %prefix()a", "%prefix()a", "as a&n", "a&n", "a%&n", "as a%&n"]
+        {
             let query = format!("select a.bad from clin.dm {alias}, work.scratch as a");
             assert_eq!(columns(&query), ["work.scratch.bad"], "{query}");
         }
@@ -339,7 +346,9 @@ mod tests {
             let expected: &[&str] = if alias.starts_with("as") { &["work.dm.bad"] } else { &[] };
             assert_eq!(columns(&query), expected, "{query}");
         }
-        assert_eq!(columns("select dm.bad from clin.dm &clause"), ["clin.dm.bad"]);
+        for clause in ["&clause", "%&clause"] {
+            assert_eq!(columns(&format!("select dm.bad from clin.dm {clause}")), ["clin.dm.bad"], "{clause}");
+        }
     }
 
     #[test]

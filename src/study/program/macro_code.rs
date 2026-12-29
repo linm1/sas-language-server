@@ -34,7 +34,7 @@ const SILENT_MACRO_STATEMENTS: [&str; 14] = [
 pub(super) fn generates(statement: &[&Token]) -> bool {
     statement.first().is_some_and(|first| {
         let word = first.text.as_str();
-        word.starts_with('%') && !word.ends_with(':') && !SILENT_MACRO_STATEMENTS.contains(&word)
+        is_call(word) && !word.ends_with(':') && !SILENT_MACRO_STATEMENTS.contains(&word)
     })
 }
 
@@ -54,7 +54,7 @@ pub(super) fn sas_code<'a>(mut tokens: &'a [&'a Token]) -> (&'a [&'a Token], boo
             "%abort" | "%copy" | "%display" | "%do" | "%end" | "%global" | "%goto" | "%inc" | "%include" | "%input"
             | "%let" | "%local" | "%put" | "%return" | "%symdel" | "%syscall" | "%sysexec" | "%syslput"
             | "%sysrput" | "%window" => &[],
-            word if word.starts_with('%') => {
+            word if is_call(word) => {
                 let rest = &rest[after_group(rest, 0)..];
                 if is(rest.first(), ":") { &rest[1..] } else { rest }
             }
@@ -65,13 +65,30 @@ pub(super) fn sas_code<'a>(mut tokens: &'a [&'a Token]) -> (&'a [&'a Token], boo
     }
 }
 
-/// Returns true when a token outside single quotation marks calls a macro or refers to a macro variable. A `&` that
-/// stands alone is the operator AND.
+/// Returns true when a text starts with a macro trigger, which is a `&` directly followed by a letter, `_` or `&`, or a
+/// `%` directly followed by a letter or `_`.
+pub(in crate::study) fn starts_with_trigger(text: &str) -> bool {
+    match text.as_bytes() {
+        [b'&', next, ..] => next.is_ascii_alphabetic() || matches!(next, b'_' | b'&'),
+        [b'%', next, ..] => next.is_ascii_alphabetic() || *next == b'_',
+        _ => false,
+    }
+}
+
+/// Returns true when a text holds macro code, which is a macro trigger anywhere in it. A text in single quotation marks
+/// holds none.
+pub(in crate::study) fn is_macro_code(text: &str) -> bool {
+    !text.starts_with('\'') && text.char_indices().any(|(at, _)| starts_with_trigger(&text[at..]))
+}
+
+/// Returns true when one of the tokens holds macro code.
 pub(super) fn holds_macro_code(tokens: &[&Token]) -> bool {
-    tokens.iter().any(|token| {
-        let reference = token.text.contains('&') && !token.text.chars().all(|c| c == '&');
-        !token.text.starts_with('\'') && (reference || token.text.contains('%'))
-    })
+    tokens.iter().any(|token| is_macro_code(&token.text))
+}
+
+/// Returns true when a token is a macro call or macro statement, which starts with `%` and holds macro code.
+pub(super) fn is_call(text: &str) -> bool {
+    text.starts_with('%') && is_macro_code(text)
 }
 
 /// Returns true when the name at `at` is only a part of a name, because a macro call is written directly before or
@@ -82,7 +99,7 @@ pub(super) fn attached(tokens: &[&Token], at: usize) -> bool {
 
 /// Returns true when a macro call starts where the token at `at` ends.
 fn followed(tokens: &[&Token], at: usize) -> bool {
-    tokens.get(at + 1).is_some_and(|next| next.start == tokens[at].end && next.text.starts_with('%'))
+    tokens.get(at + 1).is_some_and(|next| next.start == tokens[at].end && is_call(&next.text))
 }
 
 /// Returns true when the token at `at` starts where the arguments of a macro call end.
@@ -98,7 +115,7 @@ fn follows_call(tokens: &[&Token], at: usize) -> bool {
             "(" => {
                 depth -= 1;
                 if depth == 0 {
-                    return index.checked_sub(1).is_some_and(|name| tokens[name].text.starts_with('%'));
+                    return index.checked_sub(1).is_some_and(|name| is_call(&tokens[name].text));
                 }
             }
             _ => {}
@@ -199,23 +216,77 @@ pub(super) fn skipped_clauses(tokens: &[&Token], table_names: &[usize]) -> Vec<R
 #[cfg(test)]
 mod tests {
     use super::super::read;
+    use super::*;
+    use crate::diagnostics::semantic::lex;
+
+    #[test]
+    fn takes_only_a_macro_trigger_outside_single_quotes_as_macro_code() {
+        let holds = |text: &str| holds_macro_code(&lex::statements(text)[0].iter().collect::<Vec<_>>());
+        for code in ["&a", "&_a", "a&b", "&&a&i", "&&", "%m", "%_m", "%&m", "\"R&D\"", "\"100%pure\"", "\"'&v'\""] {
+            assert!(holds(&format!("x {code};")), "{code}");
+        }
+        for text in ["a & b", "a& b", "50%", "% m", "\"Change (%)\"", "\"Signs & Symptoms\"", "\"&1 %1 a&\"", "'&a %m'"]
+        {
+            assert!(!holds(&format!("x {text};")), "{text}");
+        }
+    }
+
+    #[test]
+    fn reads_the_parts_that_hold_a_percent_or_ampersand_without_a_trigger() {
+        let step = |statement: &str| read(&format!("data a; {statement}; run;")).steps.remove(0);
+        for label in ["\"Change (%)\"", "\"Signs & Symptoms\""] {
+            assert_eq!(step(&format!("label x={label} y='b'")).attributes.len(), 2, "{label}");
+            assert_eq!(step(&format!("attrib x length=$8 label={label} y length=8")).attributes.len(), 3, "{label}");
+        }
+        let constants = |statement: &str| {
+            let program = read(&format!("data a; {statement}; run;"));
+            program.constants.into_iter().map(|constant| constant.value).collect::<Vec<_>>()
+        };
+        assert_eq!(constants("if x='A&B' then y=\"50%\""), ["A&B", "50%"]);
+        assert_eq!(constants("if x='%m' or x=\"Signs & Symptoms\" then y=1"), ["%m", "Signs & Symptoms"]);
+        assert!(constants("if x=\"R&D\" then y=1").is_empty());
+        let program = read("data a; set b(where=(x=\"50%\") keep=x rename=(x=y)); run;");
+        assert_eq!(program.reads[0].options.variables.len(), 3);
+        let program = read("proc sql; select a.x, \"(%)\" as unit from lib.t a where a.y=\"& z\"; quit;");
+        assert_eq!(program.columns.len(), 2);
+    }
+
+    #[test]
+    fn reads_no_data_set_from_inest() {
+        let program = read("proc reg data=clin.a inest=clin.b; run;");
+        let members: Vec<&str> = program.reads.iter().map(|read| read.table.member.as_str()).collect();
+        assert_eq!(members, ["a"]);
+        assert!(program.writes.is_empty());
+    }
+
+    #[test]
+    fn counts_a_let_inside_a_macro_toward_the_one_let_of_a_name() {
+        let step = "data a; set clin.&ds; run;";
+        let one = format!("%let ds=x; {step}");
+        assert_eq!(read(&one).reads.len(), 1);
+        let two = format!("%let ds=x; %macro m; %let ds=y; %mend; {step}");
+        assert!(read(&two).reads.is_empty());
+    }
 
     #[test]
     fn leaves_a_condition_unchecked_when_its_action_holds_macro_code() {
         let constants = |statement: &str| read(&format!("data a; {statement}; run;")).constants.len();
-        for action in ["y=&value", "y{&i}=1", "y=\"&value\"", "y=\"50%\""] {
+        for action in ["y=&value", "y{&i}=1", "y=\"&value\"", "y=\"%value\""] {
             assert_eq!(constants(&format!("if x='BAD' then {action}")), 0, "{action}");
         }
         for action in ["y=1", "y=a & b", "output"] {
             assert_eq!(constants(&format!("if x='BAD' then {action}")), 1, "{action}");
         }
+        // The assigned constant is recorded beside the one of the condition.
+        assert_eq!(constants("if x='BAD' then y=\"50%\""), 2);
     }
 
     #[test]
     fn skips_a_statement_that_holds_double_quoted_macro_code() {
         let step = |statement: &str| read(&format!("data a; {statement}; run;")).steps.remove(0);
         assert_eq!(step("attrib x length=8 label=\"&l\"").attributes.len(), 0);
-        assert_eq!(step("attrib x length=8 label='&l'").attributes.len(), 1);
+        // The length and the single-quoted label.
+        assert_eq!(step("attrib x length=8 label='&l'").attributes.len(), 2);
         assert!(read("data a; if x=\"&v\" or y='BAD' then z=1; run;").constants.is_empty());
     }
 }

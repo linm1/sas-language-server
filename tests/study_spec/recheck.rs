@@ -151,6 +151,17 @@ quit;"#,
 }
 
 #[test]
+fn sql_literal_percent_keeps_column_check_in_select_list() {
+    validate(
+        "recheck-sql-literal-percent",
+        r#"proc sql;
+/* 🧪 */ select a.bad, "n (%)" as lbl from clin.dm a;
+quit;"#,
+        &[("SAS040", 2, 19, &["DM", "BAD"])],
+    );
+}
+
+#[test]
 fn sql_single_quoted_ampersand_keeps_column_check_in_select_list() {
     validate(
         "recheck-sql-single-quoted-ampersand",
@@ -203,6 +214,85 @@ fn label_statement_with_macro_code_skips_attribute_check() {
         r#"data adxx;
 label studyid="Temp" &more_labels;
 run;"#,
+        &[],
+    );
+}
+
+#[test]
+fn label_with_double_quoted_macro_code_skips_attribute_checks() {
+    validate(
+        "recheck-label-double-quoted-macro",
+        r#"data adxx;
+label studyid="&lbl" paramcd="Wrong";
+label studyid="%upcase(x)" paramcd="Wrong";
+label studyid="&&pre&i" paramcd="Wrong";
+run;"#,
+        &[],
+    );
+}
+
+#[test]
+fn label_literal_ampersand_keeps_attribute_checks() {
+    validate(
+        "recheck-label-literal-ampersand",
+        r#"data adxx;
+label paramcd="Signs & Symptoms" studyid="Wrong";
+run;"#,
+        &[("SAS044", 2, 15, &["ADXX", "PARAMCD"]), ("SAS044", 2, 42, &["ADXX", "STUDYID"])],
+    );
+}
+
+#[test]
+fn attrib_literal_percent_keeps_attribute_checks() {
+    validate(
+        "recheck-attrib-literal-percent",
+        r#"data adxx;
+attrib studyid label="Change (%)" paramcd label="Wrong";
+attrib x label="50% done" studyid label="Wrong";
+run;"#,
+        &[
+            ("SAS044", 2, 22, &["ADXX", "STUDYID"]),
+            ("SAS044", 2, 49, &["ADXX", "PARAMCD"]),
+            ("SAS044", 3, 41, &["ADXX", "STUDYID"]),
+        ],
+    );
+}
+
+#[test]
+fn proc_inest_option_skips_column_checks() {
+    validate(
+        "recheck-proc-inest",
+        "proc logistic data=work.source inest=clin.dm(keep=bad);
+model outcome = predictor;
+run;",
+        &[],
+    );
+}
+
+#[test]
+fn proc_datasets_append_data_skips_column_checks() {
+    validate(
+        "recheck-proc-append-data",
+        "proc datasets library=work;
+append base=work.scratch data=clin.dm(keep=bad);
+run;
+quit;",
+        &[],
+    );
+}
+
+#[test]
+fn macro_local_let_prevents_resolution_of_global_let() {
+    validate(
+        "recheck-macro-local-let",
+        "%let src=clin.dm;
+%macro m;
+%local src;
+%let src=work.x;
+%mend;
+data s;
+set &src(keep=bad);
+run;",
         &[],
     );
 }

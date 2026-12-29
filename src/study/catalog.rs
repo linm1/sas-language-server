@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use lsp_types::Range;
 use serde::Deserialize;
 
+use super::program::{is_macro_code, starts_with_trigger};
 use crate::analysis::MacroCall;
 use crate::diagnostics::Finding;
 use crate::signature::split_arguments;
@@ -139,7 +140,7 @@ pub fn created<'a>(
                 }
                 Creates::PrefixParameter(parameter) => {
                     let value = entry.value(call, parameter).map(str::trim).unwrap_or_default();
-                    if !value.is_empty() && !value.contains(['&', '%']) {
+                    if !value.is_empty() && !is_macro_code(value) {
                         prefixes.insert(value.to_ascii_lowercase());
                     }
                 }
@@ -191,7 +192,7 @@ fn keyword(argument: &str) -> Option<(&str, &str)> {
 /// Returns true for an argument that the macro processor can turn into several arguments, which is a macro variable
 /// reference or a macro call that is not written after `name=`.
 fn expands(argument: &str) -> bool {
-    if keyword(argument).is_some() {
+    if keyword(argument).is_some() || !starts_with_trigger(argument) {
         return false;
     }
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
@@ -282,7 +283,7 @@ mod tests {
         for expandable in ["&a", "&a.", "&&a&i", "%m", "%m(x=1)", "%m (x)"] {
             assert!(expands(expandable), "{expandable}");
         }
-        for fixed in ["a=&x", "&a x", "%m(x) y", "% ", "x", ""] {
+        for fixed in ["a=&x", "&a x", "%m(x) y", "% ", "&", "&1", "%1", "x", ""] {
             assert!(!expands(fixed), "{fixed}");
         }
     }

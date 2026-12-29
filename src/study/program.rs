@@ -3,7 +3,7 @@
 //! assigns to variables.
 //!
 //! The text is read statement by statement from tokens, so that macro code around a statement does not hide it. A part
-//! that holds `&` or `%` is left out, except for a data set name whose `%LET` value is known.
+//! that holds macro code is left out, except for a data set name whose `%LET` value is known.
 
 mod attributes;
 mod macro_code;
@@ -13,7 +13,8 @@ use std::collections::HashMap;
 
 use crate::diagnostics::semantic::lex::{self, Token};
 use attributes::{attrib_statement, format_statement, label_statement, length_statement};
-use macro_code::{attached, generates, holds_macro_code, sas_code};
+use macro_code::{attached, generates, holds_macro_code, is_call, sas_code};
+pub(super) use macro_code::{is_macro_code, starts_with_trigger};
 
 /// A variable name with its bytes.
 #[derive(Clone, Debug)]
@@ -231,7 +232,7 @@ fn literal(token: &Token) -> Option<String> {
     let quote = token.text.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
     let inner = token.text.strip_prefix(quote)?.strip_suffix(quote)?;
     let value = inner.replace(&format!("{quote}{quote}"), &quote.to_string());
-    (!value.contains(['&', '%'])).then_some(value)
+    (!is_macro_code(&token.text)).then_some(value)
 }
 
 /// Returns the index of the parenthesis that closes the one at `open`, or the number of tokens.
@@ -384,7 +385,7 @@ impl Parser {
         let mut at = from;
         while at < tokens.len() && tokens[at].text != "/" && !is(tokens.get(at + 1), "=") {
             let token = tokens[at];
-            if token.text.starts_with('%') {
+            if is_call(&token.text) {
                 // A macro call can name the data set, and the parentheses after it can be its options.
                 at = after_group(tokens, after_group(tokens, at + 1));
                 continue;
