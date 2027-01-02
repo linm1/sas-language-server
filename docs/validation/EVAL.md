@@ -18,10 +18,11 @@ python scripts/bench_validate.py <baseline binary> <new binary> <workspace dir> 
 - `clinical_eval` writes `target/clinical-eval.json`: every seed with its class, file, line, anchors, mutated line, new
   findings and whether it was detected.
 - `external_sweep` (part of the same test file, not ignored) runs `check --fail-on error` on every `.sas` file under
-  `tests/fixtures/grammar`, which are the 22 committed probe programs and, when it is checked out, the 356 files of the
-  external corpus. `TREE_SITTER_SAS_DIR` names a tree-sitter-sas repository whose `test/fixtures` is swept instead. It
-  asserts exit code 0 or 1, the JSON shape and that every file is listed. It asserts nothing about findings; audit
-  `target/external-sweep.json`.
+  `tests/fixtures/grammar`, which are the 22 committed probe programs and, when it is checked out, the external corpus.
+  `TREE_SITTER_SAS_DIR` names a tree-sitter-sas repository whose `test/fixtures` is swept instead. It asserts exit code
+  0 or 1, the JSON shape, that every file is listed and that no file is truncated. When the external corpus is checked
+  out, it also asserts at least 350 external files. It prints the number of files and asserts nothing about findings;
+  audit `target/external-sweep.json`, which holds the file, line, column and message of each finding.
 - The benchmark needs Python 3, standard library only. Build both binaries with `--release`. The baseline is a build
   from before the validator. The target file is relative to the workspace or absolute inside it. It reports median and
   p95 (nearest rank; with 5 cold runs, p95 is the slowest run). Cold MCP time runs from process start to the first
@@ -41,7 +42,8 @@ programs, one defect each, marked `/*@class*/` on the defect line.
   rule (a gap of the contract) is matched by any error or warning there.
 - The first anchor is the defect line. Some classes have further anchors where the same defect may rightly be reported:
   a removed `%mend`, `%end` or `end` (the place of the closer, and for `%end` also the `%mend`, for `end` the `run;`);
-  a missing `;` before `by` in PROC SORT (the PROC line, SAS010); a removed `BY` of a merge (each `first.`/`last.` use, SAS021); a misspelled keyword (the line of the call). The test
+  a missing `;` before `by` in PROC SORT (the PROC line, SAS010); a missing `;` of the PROC statement of a reviewed
+  procedure (the first word of the next statement, SAS034, which is then a name on the PROC statement); a removed `BY` of a merge (each `first.`/`last.` use, SAS021); a misspelled keyword (the line of the call). The test
   prints how many seeds were detected only through a further anchor.
 - Precision: new findings that match an anchor of their seed, over all new findings. A cascade far from the defect
   counts against precision.
@@ -58,6 +60,12 @@ programs, one defect each, marked `/*@class*/` on the defect line.
   `unbalanced_quote`) depend on where the grammar recovers from the error, so they measure the grammar as much as the
   rules. Every other static class is a rule class.
 - Asserted for the rule classes: precision >= 0.98 and recall on covered seeds >= 0.95.
+- SAS034 is also scored alone, so that the other rules cannot hide it. Its precision is the new SAS034 findings that
+  match an anchor that accepts SAS034, over all new SAS034 findings of the seeds of every class. Its recall is the
+  detected covered seeds of `unknown_proc_option`, over all covered seeds of that class. A seed of this class counts
+  as detected only when a SAS034 finding has exactly the range of the invented name, which is its line, column, end
+  line and end column, and a SAS034 finding with another range matches nothing there. Asserted: precision >= 0.98,
+  recall >= 0.95 and at least 100 PROC statements of `tests/clinical` with a seed.
 - Asserted for the syntax classes: recall >= 0.90 and precision >= 0.75. These floors stop a regression.
 - Asserted for the clean study: no error or warning except the findings listed in `KNOWN_GRAMMAR_GAPS` of
   `tests/clinical_eval.rs`. Each of them is valid SAS that the grammar does not parse, and each needs a change in
@@ -74,7 +82,7 @@ Static: decidable from the source text. Runtime: needs the data or a SAS session
 
 | Class | Kind | Mutation | Accepted rules |
 |---|---|---|---|
-| missing_semicolon | static | drop `;` of a step-ending `run`/`quit` before a global or step statement, between two assignments, or of a `proc` statement before `by`/`var`/`tables`/`column` | SAS001, SAS002 (PROC SORT before BY: also SAS010 at the PROC) |
+| missing_semicolon | static | drop `;` of a step-ending `run`/`quit` before a global or step statement, between two assignments, or of a `proc` statement before `by`/`var`/`tables`/`column` | SAS001, SAS002 (PROC SORT before BY: also SAS010 at the PROC; reviewed procedure: also SAS034 at the next statement) |
 | unbalanced_paren | static | drop the first `)` of each statement | SAS001, SAS002 |
 | unbalanced_quote | static | drop the closing quote of each string | SAS001, SAS002, SAS008 |
 | missing_run_before_use | static | drop `run;` of a step whose CALL SYMPUTX variable is used before the next step; gap when `%if`, `%do` or a macro call joins the step | SAS020 |
@@ -86,6 +94,7 @@ Static: decidable from the source text. Runtime: needs the data or a SAS session
 | open_then_not_do | static | open code: remove `%do` and its `%end` | SAS012 |
 | open_iterative_do | static | open code: turn `%do` into an iterative `%do`; hand-written `%while`, `%until`, bare `%do` | SAS012 |
 | misspelled_proc | static | swap two letters of each procedure name | SAS013 |
+| unknown_proc_option | static | insert ` zzbogus=1` directly before the `;` of each PROC statement of a procedure that SAS034 checks, and ` zzbogus` in a second seed. The second seed is a gap when the statement has macro code outside the values of its options, because the contract does not report a bare name after such code. Hand-written seeds add names at the start of the options, in upper case and after text outside ASCII. Anchor at the invented name | SAS034 |
 | sort_without_by | static | drop the BY of each PROC SORT | SAS010 |
 | merge_without_by | static | drop the BY of each merge step | SAS022 (SAS021 at the `first.`/`last.` uses) |
 | first_last_not_in_by | static | rename each `first.x`/`last.x`; drop the BY of a step that uses them without a merge | SAS021 |

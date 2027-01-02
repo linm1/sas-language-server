@@ -23,7 +23,7 @@ Every finding has a rule ID, a severity (`error`, `warning`, `info`, `hint`), a 
 | SAS010 | error | PROC SORT with neither a BY nor a KEY statement. |
 | SAS011 | error | `%END` without an open `%DO`. |
 | SAS012 | error | Macro statement not valid in open code (outside `%MACRO`): a nested open-code `%IF`; a `%THEN` or `%ELSE` action that is not a `%DO` block; a `%DO` block that is not the action of `%THEN` or `%ELSE`; an iterative `%DO`, `%DO %WHILE` or `%DO %UNTIL`. Rules of SAS 9.4M5 and later. |
-| SAS013 | warning | Procedure name that SAS does not have (curated list; names from the `procedures` setting count as known). |
+| SAS013 | warning | Procedure name that SAS does not have. The curated list, the procedures of the option table of SAS034 and the names from the `procedures` setting count as known. |
 | SAS020 | warning | `&name` in the same DATA step that creates `name` with CALL SYMPUT or CALL SYMPUTX. The reference resolves when the step compiles, before the CALL runs. |
 | SAS021 | warning | `FIRST.x` or `LAST.x` where `x` is not a variable of the step's BY statement, or the step has no BY statement. |
 | SAS022 | warning | MERGE of two or more data sets (a data set list such as `d1-d3` counts as several) with no BY statement. |
@@ -38,6 +38,7 @@ Every finding has a rule ID, a severity (`error`, `warning`, `info`, `hint`), a 
 | SAS031 | warning | A numeric value compared as text with an identifier: in a PROC SQL `ON` or `WHERE` conjunction that also requires a column to equal a quoted text that names the numeric column, `STRIP(PUT(column, BESTw.))` or an equivalent form is compared with a column that its table, as the statements before the query build it, does not hold as the result of `PUT` or `INPUT`. An alias that the `SELECT` list gives is not a column of a table. |
 | SAS032 | warning | A selection that depends on an unordered row number: `_N_` is assigned from a table that PROC SQL created without `ORDER BY`, is the last BY variable of a PROC SORT, and a later `FIRST.` or `LAST.` of an earlier key keeps a record that shows values other than the keys and computed values. A copy of a variable of the record is not computed. A condition that keeps only the groups of one record, and keys that `GROUP BY`, `SELECT DISTINCT` or `NODUPKEY` make unique, are not reported. A grouped query that also selects a column that is not grouped does not make its groups unique. |
 | SAS033 | warning | Call of a macro of a macro catalogue that gives no value for a required parameter, when no file of the workspace or the autocall folders defines the macro. |
+| SAS034 | warning | Name on the PROC statement that is not an option of the procedure, for 27 procedures whose options were reviewed. Names are checked and values are not. Aliases, the first three or more letters of an option, names with `&` or `%`, bare names after macro code in the statement and names from the `procedureOptions` setting are not reported. |
 | SAS040 | warning | A variable that a data set option or a PROC SQL column of a study data set names and that the specification of the data set does not have. |
 | SAS041 | warning | A quoted constant compared with or assigned to a variable whose codelist does not hold it. A constant that the derivation or mapping text of the variable holds in quotation marks is accepted. A comparison that selects records to remove is not checked: `^=`, `~=`, `¬=`, `NE`, `NOT IN`, a comparison inside a negated group, and the condition of `IF ... THEN DELETE`. |
 | SAS042 | warning | A name of a KEEP list of a study data set that the program writes and that the specification does not have. |
@@ -45,6 +46,8 @@ Every finding has a rule ID, a severity (`error`, `warning`, `info`, `hint`), a 
 | SAS044 | warning | A label, length or format of a variable of a study data set that the program writes and that differs from the specification. |
 
 SAS031 and SAS032 apply to SAS files only. They are reported on the line of the comparison and of the row number in the BY statement. They are silent on a step that macro code can change and in the branches of `%IF` and `%DO` blocks. A macro call or `%INCLUDE` between steps ends what SAS032 knows about the data sets.
+
+SAS034 applies to SAS files only. [`PROCEDURE_OPTIONS.md`](PROCEDURE_OPTIONS.md) lists its procedures, the names that it checks, the cases in which it is silent and the option table. The setting `diagnostics.procedureOptions` set to `false` turns it off.
 
 SAS033 and SAS040 to SAS044 apply to SAS files only and are described in [`docs/study/SPEC.md`](../study/SPEC.md). SAS033 needs the setting `macroCatalogs`, and SAS040 to SAS044 need the setting `specWorkbooks`, which name the macro catalogues and the specification workbooks. A catalogue macro with `creates` also defines macro variables for SAS006.
 
