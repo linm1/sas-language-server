@@ -219,6 +219,9 @@ fn a_bare_name_after_macro_code_in_the_statement_is_not_reported() {
             "proc lifetest data=a timelist=0 to &last «zzbogus»; time t*c(0); run;",
             "proc lifetest data=a timelist=0 to 20 by &step «zzbogus»; time t*c(0); run;",
             "proc lifetest data=a timelist=1,&last «zzbogus»; time t*c(0); run;",
+            "proc lifetest data=a timelist=0 , +%eval(10) «zzbogus»; time t*c(0); run;",
+            "proc lifetest data=a timelist=0 , -&x «zzbogus»; time t*c(0); run;",
+            "proc lifetest data=a timelist=0 to 9 , -&x «zzbogus»; time t*c(0); run;",
             "proc lifetest data=a timelist=0 to %eval(&n) «zzbogus»; time t*c(0); run;",
             "proc lifetest data=a timelist=0 to 20 &opts zzbogus; time t*c(0); run;",
             "proc print data=a noobs &opts zzbogus; run;",
@@ -392,6 +395,25 @@ fn a_statement_with_a_syntax_error_or_a_missing_token_is_not_reported() {
         let expected: Vec<Value> = marks.iter().map(Mark::finding).collect();
         assert_eq!(of_rule(findings, "SAS034"), expected, "{program}");
     }
+}
+
+#[test]
+fn the_words_of_a_macro_comment_are_not_checked() {
+    verify(
+        "macro-comment",
+        None,
+        &[
+            "proc print data=a %* show the first rows; noobs; run;",
+            "%macro m; proc print data=a %* show the first rows; noobs; run; %mend m;",
+            "proc sort data=a %* keep one row; nodupkey; by x; run;",
+            "proc print data=a %* first rows only; run;",
+            "proc print data=a %*noobs is wanted here; run;",
+            "proc print data=a %* show the\n  first rows; noobs; run;",
+            // The names before the comment are checked.
+            "proc print data=a «zzbogus» %* note; run;",
+            "proc print data=a «zzbogus»=1 %* note; run;",
+        ],
+    );
 }
 
 #[test]

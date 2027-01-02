@@ -58,7 +58,8 @@ A name is known when one of these holds. Letter case does not matter.
 - A bare `to` or `by` is followed by a number, by a macro variable or by a macro call, with or without a sign before it. It belongs to a list such as `timelist=0 to 20 by 2` of PROC LIFETEST and `ridge=0 to 0.1 by 0.01` of PROC REG.
 - A bare name is next to an operator other than `/`, such as `,`, `*` or `:`. White space between them does not matter, so `zzbogus * zzother` is not reported.
 - A bare name comes after a reported name, and no known name and no option with a value stands between them. It can belong to the reported name. `zzone=a b c` and `zzone zztwo` give one finding, for `zzone`, and `zzone noobs zztwo` gives two. This does not apply to an option with a value, so `zzone zztwo=1` gives two findings.
-- The statement holds a syntax error or a missing token, or is inside a syntax error.
+- The name is in a macro comment, which starts with `%*` and ends with a semicolon. SAS removes the comment, but the grammar reads its words as names of the PROC statement and ends the statement at the semicolon. The names from `%*` on are not checked, and the names before it are checked as if the statement ended there. `proc print data=a %* show the first rows; noobs; run;` gives no SAS034, and `proc print data=a zzbogus %* note; run;` is reported for `zzbogus`. An option after the comment is not checked.
+- The statement holds a syntax error or a missing token, or is inside a syntax error. This includes a syntax error that the words of a macro comment cause, such as a `)` without a `(`, and the names before the comment are then not checked either.
 
 `proc sort data=a by x;` has lost a semicolon. It gives SAS034 for `by` and not for `x`, in addition to SAS010.
 
@@ -161,6 +162,8 @@ The server knows the 530 functions of `server/pubsdata/Functions/en/base.json` o
 - A function with several forms, or whose syntax text cannot be read reliably, has its name only. Hover then shows the name in upper case without parentheses in a `sas` code block, the detail of completion is the same name, and signature help gives no signature.
 - At least 400 of the 530 functions have parameters or `()`. A signature holds the name, parameter names of letters, digits, `_` and `-` with an optional `(s)` or `...` after them, and the characters `(`, `)`, `,`, `<`, `>` and space, with the brackets in pairs. It holds no markup of the source.
 - A function that PROC FCMP of the workspace defines under the same name keeps its own signature in signature help and is offered once in completion, with its own signature. A variable of the program with such a name is still offered as a variable next to the function. The name in a call, also of a CALL routine or of a method of an object, and the name after FUNCTION or SUBROUTINE in PROC FCMP are not variables, so completion offers no variable for them.
+- A name before parentheses that is no built-in function, none of these functions, no PROC FCMP function of the workspace and no module that `START` defines can be an array, so completion still offers it as a variable.
+- The name of a PROC IML module after `START`, `FINISH`, `CALL` or `RUN` and in `MODULE=` of `STORE`, `LOAD` and `REMOVE` is not a variable. This holds where the grammar reads the statement as one of PROC IML. A `RUN` directly after `PROC IML;`, `START`, `DO;`, `THEN` or `ELSE`, and a `RUN` with arguments of a module that no `START` defines, can still give a variable.
 - No rule uses the functions. A call of an unknown function gives no finding.
 
 | Call | Signature |

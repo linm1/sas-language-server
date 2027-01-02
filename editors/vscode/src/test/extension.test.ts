@@ -116,7 +116,9 @@ suite('extension', () => {
     }
   });
 
-  test('packages LICENSE and THIRD_PARTY_NOTICES.md in the folder of the extension', async () => {
+  test('packages LICENSE and THIRD_PARTY_NOTICES.md in the folder of the extension', async function (this: Mocha.Context) {
+    // listFiles starts `npm list`, which can take longer than the limit of .vscode-test.mjs on a loaded computer.
+    this.timeout(120_000);
     const extension = vscode.extensions.getExtension(EXTENSION_ID);
     assert.ok(extension, `${EXTENSION_ID} is not installed in the test instance`);
     const cwd = extension.extensionPath;

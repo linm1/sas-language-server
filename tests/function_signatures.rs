@@ -687,6 +687,44 @@ run;
     session.close();
 }
 
+/// The name of a PROC IML module is not a variable, also in a macro, after START and FINISH, and after RUN with a
+/// comment before the name. RoundZ is also the name of an added function, which stays offered.
+#[test]
+fn the_names_of_proc_iml_modules_are_not_variables() {
+    let programs = [
+        "%macro m;
+proc iml;
+  start RoundZ(value);
+    return(value);
+  finish RoundZ;
+  zz = 1;
+quit;
+%mend m;
+",
+        "%macro m;
+proc iml;
+  x = 2;
+  run /* comment */ RoundZ;
+  zz = 1;
+quit;
+%mend m;
+",
+    ];
+    for (i, text) in programs.into_iter().enumerate() {
+        let mut session = Session::open(&format!("iml-{i}"), text);
+        let items = session.completion("zz = ");
+        let offered = |name: &str, kind: u64| {
+            items.iter().any(|item| {
+                item["label"].as_str().is_some_and(|label| label.eq_ignore_ascii_case(name)) && item["kind"] == kind
+            })
+        };
+        assert!(offered("roundz", FUNCTION), "the function is offered: {text}");
+        assert!(!offered("roundz", VARIABLE), "the module is not a variable: {text}");
+        assert!(offered("zz", VARIABLE) || offered("value", VARIABLE), "variables are offered: {text}");
+        session.close();
+    }
+}
+
 /// `é` is two bytes and one UTF-16 code unit, and `😀` is four bytes and two units. A position that is read in the
 /// wrong encoding lands in another argument or outside the call.
 #[test]
