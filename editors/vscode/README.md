@@ -4,7 +4,7 @@ This extension registers the `sas`, `ds2` and `casl` languages for `.sas`, `.ds2
 
 ## Features
 
-- Diagnostics for syntax errors, undefined macro variables and unused `%LOCAL` macro variables
+- Diagnostics for syntax errors, undefined macro variables, unused `%LOCAL` macro variables and unknown options of PROC statements
 - Go to definition, find references, hover, document and workspace symbols, and completion for macros, macro variables, data sets, librefs, filerefs, formats and functions
 - Semantic highlighting, and a TextMate grammar that colours files before the server starts and colours `sas`, `ds2` and `casl` code blocks in Markdown
 - The program text of PROC DS2 and PROC CAS is highlighted as DS2 and CASL
@@ -25,8 +25,11 @@ Each platform-specific package includes the server executable. The `sasLanguageS
 | `sasLanguageServer.path` | The path of the server executable. Empty uses the included executable. |
 | `sasLanguageServer.autocall` | Directories whose `.sas` files define autocall macros |
 | `sasLanguageServer.macroVariables` | Macro variables defined outside the workspace, such as in an autoexec file |
+| `sasLanguageServer.procedures` | Procedure names that are not reported as unknown |
+| `sasLanguageServer.procedureOptions` | Option names that are not reported as unknown, as lists by procedure name, such as `{ "print": ["myoption"] }` |
 | `sasLanguageServer.diagnostics.undefinedMacroVariables` | Reports references to macro variables that no workspace file defines |
 | `sasLanguageServer.diagnostics.unusedLocalMacroVariables` | Marks `%LOCAL` macro variables that the macro does not use |
+| `sasLanguageServer.diagnostics.procedureOptions` | Reports names on a PROC statement that are not options of the procedure |
 | `sasLanguageServer.log` | The log level of the server output channel |
 | `sasLanguageServer.trace.server` | Traces the messages between VS Code and the server |
 

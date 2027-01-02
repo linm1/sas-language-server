@@ -1,0 +1,2 @@
+# The script writes this file with LF, and a checkout has to hold the same bytes.
+/data/procedures/options.json text eol=lf

@@ -14,7 +14,7 @@ cargo install --path .             # installs sas-language-server into ~/.cargo/
 cargo test
 ```
 
-A tag that starts with `v` runs `.github/workflows/release.yml`, which runs the tests of `.github/workflows/ci.yml` on Linux and Windows and then builds the server on a runner of each architecture. It builds for x86_64 Windows with the C runtime linked statically and for x86_64 and arm64 Linux with musl, so the Linux executables are static. Each executable runs the smoke test `scripts/smoke_test.py` before and after it is packaged. The tag must equal the versions of `Cargo.toml` and `editors/vscode/package.json`. The GitHub release holds one archive per platform, a VS Code extension for each of `win32-x64`, `linux-x64` and `linux-arm64` that contains the server, and `SHA256SUMS.txt`. The files are not signed. A manual run of the workflow builds the same files as the artifact `release-files` and publishes no release.
+A tag that starts with `v` runs `.github/workflows/release.yml`, which runs the tests of `.github/workflows/ci.yml` on Linux and Windows and then builds the server on a runner of each architecture. It builds for x86_64 Windows with the C runtime linked statically and for x86_64 and arm64 Linux with musl, so the Linux executables are static. Each executable runs the smoke test `scripts/smoke_test.py` before and after it is packaged. The tag must equal the versions of `Cargo.toml` and `editors/vscode/package.json`. The GitHub release holds one archive per platform with the executable, `LICENSE` and `THIRD_PARTY_NOTICES.md`, a VS Code extension for each of `win32-x64`, `linux-x64` and `linux-arm64` that contains the server, and `SHA256SUMS.txt`. The files are not signed. A manual run of the workflow builds the same files as the artifact `release-files` and publishes no release.
 
 `sas-language-server --version` prints the version and `--help` prints the usage text. Without `--mcp` the server speaks the Language Server Protocol, and `--stdio` is accepted for clients that pass it. `--mcp` and `--root <dir>` start the MCP server of [Agent mode](#agent-mode), and `check` [checks files](#checking-files).
 
@@ -29,7 +29,7 @@ Usage: sas-language-server [--stdio]
 
 | Feature | What the server provides |
 |---|---|
-| Diagnostics | ERROR and MISSING nodes of the SAS tree and of the DS2 and CASL programs inside PROC DS2 and PROC CAS, a `%MACRO` without `%MEND`, a `%MEND` name that differs from the macro name, GOTO and LINK labels that the DATA step does not define, macro variables that no file of the workspace defines, and `%LOCAL` macro variables that the macro does not use |
+| Diagnostics | ERROR and MISSING nodes of the SAS tree and of the DS2 and CASL programs inside PROC DS2 and PROC CAS, a `%MACRO` without `%MEND`, a `%MEND` name that differs from the macro name, GOTO and LINK labels that the DATA step does not define, macro variables that no file of the workspace defines, `%LOCAL` macro variables that the macro does not use, and names on a PROC statement that are not options of the procedure |
 | Code actions | quick fixes that insert a missing token and correct a `%MEND` name |
 | Semantic tokens | token types from `queries/highlights.scm` of the three grammars, with DS2 and CASL highlighting inside PROC DS2 and PROC CAS |
 | Document symbols | DATA and PROC steps, macro definitions, FCMP functions, IML modules, COMPUTE blocks, formats of PROC FORMAT, tables of CREATE TABLE, `%LET`, LIBNAME, FILENAME and statement labels, and the DS2 programs and methods and CASL functions and SOURCE blocks, nested as in the source |
@@ -79,8 +79,10 @@ The client sends the settings as initialization options and in `workspace/didCha
 | `autocall` | `[]` | directories whose `.sas` files define autocall macros, without their subdirectories. A relative directory is resolved against the first workspace folder |
 | `macroVariables` | `[]` | names of macro variables that are defined outside the workspace, such as in an autoexec file |
 | `procedures` | `[]` | names of procedures that are not in the list of the server and are not reported as unknown |
+| `procedureOptions` | `{}` | an object from procedure names to lists of option names that are not reported as unknown, such as `{ "print": ["myoption"] }` |
 | `diagnostics.undefinedMacroVariables` | `true` | reports macro variables that no file of the workspace defines |
 | `diagnostics.unusedLocalMacroVariables` | `true` | marks `%LOCAL` macro variables that the macro does not use |
+| `diagnostics.procedureOptions` | `true` | reports names on a PROC statement that are not options of the procedure |
 | `diagnostics.spec` | `true` | compares programs with the specification workbooks |
 | `specWorkbooks` | `[]` | the `.xlsx` specification workbooks of a study. Each item is a path, or an object with `path` and `librefs`. A relative path is resolved against the first workspace folder |
 | `macroCatalogs` | `[]` | JSON files that describe macros whose source is not in the workspace. A relative path is resolved against the first workspace folder |
@@ -166,7 +168,7 @@ language-servers = ["sas-language-server"]
 
 ### VS Code
 
-`editors/vscode` contains a client extension that registers the `sas`, `ds2` and `casl` languages, contains TextMate grammars of the three languages and starts the server. Its README describes the features and the settings for users. When the setting `sasLanguageServer.path` is empty, the extension starts the executable in its `server` directory, or `sas-language-server` on the PATH when that directory has no executable. The settings `sasLanguageServer.autocall`, `sasLanguageServer.macroVariables` and `sasLanguageServer.diagnostics.*` are the settings of the server, and `sasLanguageServer.log` sets its log level. `sasLanguageServer.lsp.enabled` set to false stops the language client of the editor, so that another SAS extension can serve the editor, and keeps the MCP server definition for agents.
+`editors/vscode` contains a client extension that registers the `sas`, `ds2` and `casl` languages, contains TextMate grammars of the three languages and starts the server. Its README describes the features and the settings for users. When the setting `sasLanguageServer.path` is empty, the extension starts the executable in its `server` directory, or `sas-language-server` on the PATH when that directory has no executable. The settings `sasLanguageServer.autocall`, `sasLanguageServer.macroVariables`, `sasLanguageServer.procedures`, `sasLanguageServer.procedureOptions` and `sasLanguageServer.diagnostics.*` are the settings of the server, and `sasLanguageServer.log` sets its log level. `sasLanguageServer.lsp.enabled` set to false stops the language client of the editor, so that another SAS extension can serve the editor, and keeps the MCP server definition for agents.
 
 ```sh
 cargo build
@@ -282,7 +284,7 @@ Antigravity reads the configuration files of the workspace. Whether the MCP serv
 
 ## Checking files
 
-`sas-language-server check [FILE]...` reports the findings of files and exits with 0 without a finding at or above `--fail-on`, 1 with one and 2 for a usage error or a file that it cannot read. `check --hook <agent>` reads the hook input of a coding agent after an edit and reports the errors and warnings of the edited SAS files in the form that the agent expects. The rules, the output formats and the paths that are read are described in [`docs/validation/CONTRACT.md`](docs/validation/CONTRACT.md). The `procedures` setting names procedures that the SAS013 rule accepts in addition to its list.
+`sas-language-server check [FILE]...` reports the findings of files and exits with 0 without a finding at or above `--fail-on`, 1 with one and 2 for a usage error or a file that it cannot read. `check --hook <agent>` reads the hook input of a coding agent after an edit and reports the errors and warnings of the edited SAS files in the form that the agent expects. The rules, the output formats and the paths that are read are described in [`docs/validation/CONTRACT.md`](docs/validation/CONTRACT.md). The `procedures` setting names procedures that the SAS013 rule accepts in addition to its list, and the `procedureOptions` setting names options that the SAS034 rule accepts.
 
 The hook configuration files are `.claude/settings.json`, `.codex/hooks.json`, `.github/hooks/sas-check.json` and `.agents/hooks.json`. Codex runs its hook after it is trusted with `/hooks`, as `.codex/config.toml` describes. Each command finds `sas-language-server` on the `PATH` and takes the current directory as the workspace root.
 
@@ -314,6 +316,10 @@ The hook configuration files are `.claude/settings.json`, `.codex/hooks.json`, `
 | `src/diagnostics.rs`, `src/diagnostics/rules.rs` | diagnostics, their rules and quick fixes |
 | `src/diagnostics/recovery.rs` | the position of syntax errors, unbalanced quotes and the suppression of follow-up errors |
 | `src/diagnostics/semantic.rs`, `src/diagnostics/semantic/` | SAS031 and SAS032, which read the program as statements and steps |
+| `src/diagnostics/options.rs` | SAS034, the unknown option of a PROC statement |
+| `src/procedures.rs` | the procedures and options of the option table |
+| `data/procedures/options.json` | the generated options of the PROC statement of each procedure |
+| `data/procedures/sas94.json` | the options of SAS 9.4 that the source of the option table lacks |
 | `src/check.rs` | the `check` command and the hooks |
 | `src/study.rs` | the specification workbooks and macro catalogues of the settings, read once for each change of a file |
 | `src/study/workbook.rs` | the reader of a specification workbook |
@@ -333,6 +339,7 @@ The hook configuration files are `.claude/settings.json`, `.codex/hooks.json`, `
 | `scripts/smoke_test.py` | the version and one language server session of a built executable |
 | `scripts/release_gate.sh` | the check that every job of a release run succeeded before it is published |
 | `scripts/build_macro_catalog.py` | a macro catalogue from Markdown files |
+| `scripts/build_procedure_options.py` | writes `data/procedures/options.json` |
 | `tests/check_cli.rs` | the `check` command and the hook input of each agent |
 | `tests/corpus.rs` | every feature at many positions of the probe programs and, when it is checked out, the external corpus, with UTF-8 and UTF-16 positions |
 | `tests/incremental.rs` | random edits through incremental parsing, compared with fresh parses |
@@ -342,6 +349,10 @@ The hook configuration files are `.claude/settings.json`, `.codex/hooks.json`, `
 | `.mcp.json`, `.codex/config.toml`, `.agents/mcp_config.json` | the MCP server for Claude Code, Codex CLI and Antigravity |
 | `docs/agent-mode` | the plan and the specification of the agent mode, and in `transcripts` one recorded session per agent |
 | `editors/vscode` | the VS Code client extension and the MCP server definition provider |
+
+## Data sources
+
+The option table `data/procedures/options.json` comes from the [SAS extension for VS Code](https://github.com/sassoftware/vscode-sas-extension) of SAS Institute Inc., under the Apache License 2.0, and from the SAS 9.4 documentation that `data/procedures/sas94.json` names. `THIRD_PARTY_NOTICES.md` names the commit and the changes. `python scripts/build_procedure_options.py <checkout of the extension>` writes the file again. [`docs/validation/PROCEDURE_OPTIONS.md`](docs/validation/PROCEDURE_OPTIONS.md) describes the table and the rule SAS034.
 
 ## Limitations
 

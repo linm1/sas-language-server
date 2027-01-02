@@ -11,12 +11,13 @@ use lsp_types::Range;
 use serde_json::json;
 use tree_sitter::Node;
 
-use super::{Finding, defined_outside_programs};
+use super::{Finding, defined_outside_programs, options};
 use crate::analysis::tables::dataset_key;
 use crate::analysis::{FileSymbols, MacroSignature, SymbolKind, has_word};
 use crate::builtins::{self, is_macro_keyword, is_sas_macro};
 use crate::document::Document;
 use crate::language::Dialect;
+use crate::procedures;
 use crate::roots::Roots;
 use crate::settings::Settings;
 use crate::study::{Catalogs, catalog};
@@ -335,7 +336,12 @@ fn visit(workspace: &Workspace, document: &Document, node: Node, context: Contex
         "data_step" => data_step(workspace, document, node, scan),
         "if_statement" => identical_branches(document, node, &mut scan.found),
         "proc_step" => proc_sort(document, node, &mut scan.found),
-        "proc_statement" => procedure_name(workspace, document, node, &mut scan.found),
+        "proc_statement" => {
+            procedure_name(workspace, document, node, &mut scan.found);
+            if !context.in_error {
+                options::unknown_options(workspace, document, node, &mut scan.found);
+            }
+        }
         "macro_if_statement" | "macro_else_clause" | "macro_do_statement" => {
             if !context.in_macro && !context.in_error {
                 open_code(document, node, context.in_if, &mut scan.found);
@@ -909,6 +915,7 @@ fn procedure_name(workspace: &Workspace, document: &Document, statement: Node, f
     let name = document.node_text(node);
     if node.kind() != "identifier"
         || builtins::is_procedure(name)
+        || procedures::find(name).is_some()
         || workspace.settings.procedures.iter().any(|known| known.eq_ignore_ascii_case(name))
     {
         return;

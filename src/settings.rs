@@ -1,5 +1,6 @@
 //! The settings that a client sends in the initialization options and in workspace/didChangeConfiguration.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -21,6 +22,8 @@ pub struct Settings {
     pub macro_variables: Vec<String>,
     /// The names of procedures that SAS has beyond the list of the server, such as those of other products.
     pub procedures: Vec<String>,
+    /// The names of options that SAS034 accepts on the PROC statement of a procedure, by the name of the procedure.
+    pub procedure_options: HashMap<String, Vec<String>>,
     /// The specification workbooks of a study. A relative path is resolved against the first workspace folder.
     pub spec_workbooks: Vec<SpecWorkbook>,
     /// The catalogues of macros whose source is not in the workspace. A relative path is resolved against the first
@@ -65,13 +68,20 @@ pub struct DiagnosticSettings {
     pub undefined_macro_variables: bool,
     /// Marks %LOCAL macro variables that the macro does not use.
     pub unused_local_macro_variables: bool,
+    /// Warns about names on a PROC statement that are no options of the procedure.
+    pub procedure_options: bool,
     /// Checks programs against the specification workbooks.
     pub spec: bool,
 }
 
 impl Default for DiagnosticSettings {
     fn default() -> DiagnosticSettings {
-        DiagnosticSettings { undefined_macro_variables: true, unused_local_macro_variables: true, spec: true }
+        DiagnosticSettings {
+            undefined_macro_variables: true,
+            unused_local_macro_variables: true,
+            procedure_options: true,
+            spec: true,
+        }
     }
 }
 

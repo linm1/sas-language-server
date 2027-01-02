@@ -16,6 +16,7 @@ pub mod links;
 pub mod logging;
 pub mod mcp;
 pub mod navigation;
+pub mod procedures;
 pub mod roots;
 pub mod scaffold;
 pub mod semantic;

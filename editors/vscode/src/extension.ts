@@ -18,12 +18,14 @@ let active: ServerController | undefined;
  * Returns the settings of the server in the format of the initialization options.
  *
  * @param configuration The sasLanguageServer section of the configuration.
- * @return The autocall, macroVariables and diagnostics settings.
+ * @return The autocall, macroVariables, procedures, procedureOptions and diagnostics settings.
  */
 function serverSettings(configuration: vscode.WorkspaceConfiguration): object {
   return {
     autocall: configuration.get<string[]>('autocall', []),
     macroVariables: configuration.get<string[]>('macroVariables', []),
+    procedures: configuration.get<string[]>('procedures', []),
+    procedureOptions: configuration.get<Record<string, string[]>>('procedureOptions', {}),
     diagnostics: configuration.get<object>('diagnostics', {}),
   };
 }
