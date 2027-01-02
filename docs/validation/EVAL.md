@@ -59,7 +59,8 @@ programs, one defect each, marked `/*@class*/` on the defect line.
 - The static classes are scored in two groups. The syntax classes (`missing_semicolon`, `unbalanced_paren`,
   `unbalanced_quote`) depend on where the grammar recovers from the error, so they measure the grammar as much as the
   rules. Every other static class is a rule class.
-- Asserted for the rule classes: precision >= 0.98 and recall on covered seeds >= 0.95.
+- Asserted for the rule classes: precision >= 0.98 and recall on covered seeds >= 0.95. The same recall is asserted
+  for the rule classes without `unknown_proc_option`, so that its many seeds do not hide a loss of another rule.
 - SAS034 is also scored alone, so that the other rules cannot hide it. Its precision is the new SAS034 findings that
   match an anchor that accepts SAS034, over all new SAS034 findings of the seeds of every class. Its recall is the
   detected covered seeds of `unknown_proc_option`, over all covered seeds of that class. A seed of this class counts
@@ -82,7 +83,7 @@ Static: decidable from the source text. Runtime: needs the data or a SAS session
 
 | Class | Kind | Mutation | Accepted rules |
 |---|---|---|---|
-| missing_semicolon | static | drop `;` of a step-ending `run`/`quit` before a global or step statement, between two assignments, or of a `proc` statement before `by`/`var`/`tables`/`column` | SAS001, SAS002 (PROC SORT before BY: also SAS010 at the PROC; reviewed procedure: also SAS034 at the next statement) |
+| missing_semicolon | static | drop `;` of a step-ending `run`/`quit` before a global or step statement, between two assignments, or of a `proc` statement before `by`/`var`/`tables`/`column` | SAS001, SAS002 (PROC SORT before BY: also SAS010 at the PROC; reviewed procedure: also SAS034 with the exact range of the first word of the next statement) |
 | unbalanced_paren | static | drop the first `)` of each statement | SAS001, SAS002 |
 | unbalanced_quote | static | drop the closing quote of each string | SAS001, SAS002, SAS008 |
 | missing_run_before_use | static | drop `run;` of a step whose CALL SYMPUTX variable is used before the next step; gap when `%if`, `%do` or a macro call joins the step | SAS020 |

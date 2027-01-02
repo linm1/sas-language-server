@@ -155,10 +155,11 @@ Text outside ASCII before the name, in a string or a comment, moves the range by
 
 The server knows the 530 functions of `server/pubsdata/Functions/en/base.json` of the same commit that its own list lacks, in addition to that list. They have a name and, where the syntax text gives them reliably, parameters. They have no description, because the text of SAS is not copied.
 
-- **Signature help** in a call of such a function gives its signature and the active parameter, as for the functions of the list. The label has the form of the list, as `SUBSTR(string, position <, length>)`. A parameter that can be repeated is one parameter that ends with `...`, and it stays active for every further argument.
+- **Signature help** in a call of such a function gives its signature and the active parameter, as for the functions of the list. The label has the form of the list, as `SUBSTR(string, position <, length>)`. A parameter that can be repeated is one parameter that ends with `...`, and it stays active for every further argument. Optional parameters at the end are nested, also when the source writes each in brackets of its own. A function without parameters has `()`.
 - **Hover** on the name shows the signature in a `sas` code block.
 - **Completion** offers the name in lower case as a function with the insert text `name($0)` and the signature as detail.
 - A function with several forms, or whose syntax text cannot be read reliably, has its name only. Hover then shows the name in upper case without parentheses in a `sas` code block, the detail of completion is the same name, and signature help gives no signature.
+- At least 400 of the 530 functions have parameters or `()`. A signature holds the name, parameter names of letters, digits, `_` and `-` with an optional `(s)` or `...` after them, and the characters `(`, `)`, `,`, `<`, `>` and space, with the brackets in pairs. It holds no markup of the source.
 - A function that PROC FCMP of the workspace defines under the same name keeps its own signature in signature help, and a variable of the program with such a name is still offered as a variable next to the function.
 - No rule uses the functions. A call of an unknown function gives no finding.
 
@@ -170,4 +171,10 @@ The server knows the 530 functions of `server/pubsdata/Functions/en/base.json` o
 | `prxparen(` | `PRXPAREN(regular-expression-id)` |
 | `whichc(` | `WHICHC(string, value...)` |
 | `allcomb(` | `ALLCOMB(count, k, variable...)` |
+| `pmt(` | `PMT(rate, number-of-periods, principal-amount <, future-amount <, type>>)` |
+| `fopen(` | `FOPEN(fileref <, open-mode <, record-length <, record-format>>>)` |
+| `iqr(` | `IQR(value...)` |
+| `geomean(` | `GEOMEAN(argument...)` |
+| `sysmsg(` | `SYSMSG()` |
 | `gitfn_pull(` | none, and hover shows `GITFN_PULL` |
+| `setlocale(`, `avg(` | none, and hover shows `SETLOCALE` and `AVG` |
