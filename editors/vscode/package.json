@@ -137,6 +137,25 @@
           "default": [],
           "description": "Names of macro variables that are defined outside the workspace, such as in an autoexec file."
         },
+        "sasLanguageServer.procedures": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Names of procedures that are not in the list of the server and are not reported as unknown."
+        },
+        "sasLanguageServer.procedureOptions": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "default": {},
+          "description": "Names of options of the PROC statement that are not reported as unknown, as lists by procedure name, such as { \"print\": [\"myoption\"] }."
+        },
         "sasLanguageServer.diagnostics.undefinedMacroVariables": {
           "type": "boolean",
           "default": true,
@@ -146,6 +165,11 @@
           "type": "boolean",
           "default": true,
           "description": "Marks %LOCAL macro variables that the macro does not use."
+        },
+        "sasLanguageServer.diagnostics.procedureOptions": {
+          "type": "boolean",
+          "default": true,
+          "description": "Reports names on a PROC statement that are not options of the procedure."
         },
         "sasLanguageServer.log": {
           "type": "string",

@@ -446,7 +446,8 @@ pub static PROCEDURES: &[Keyword] = keywords! {
 };
 
 /// The names of the procedures of SAS 9.4 and SAS Viya that have no description in `PROCEDURES` or repeat one of
-/// it, in alphabetical order. The list is curated and can miss a procedure, which the `procedures` setting adds.
+/// it, in alphabetical order. The list is curated and can miss a procedure, which the option table of `procedures.rs`
+/// or the `procedures` setting adds.
 pub static PROCEDURE_NAMES: &[&str] = &[
     "access",
     "acecas",

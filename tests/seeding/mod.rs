@@ -3,10 +3,12 @@
 //! `docs/validation/EVAL.md`. No mutation changes the number of lines of a file, so the clean and the mutated file
 //! can be compared finding by finding.
 
+mod procs;
 mod source;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use procs::proc_statements;
 pub use source::Source;
 use source::{Statement, is_name, marked, words};
 
@@ -25,6 +27,7 @@ pub const CATALOGUE: &[(&str, bool, &[&str])] = &[
     ("open_then_not_do", true, &["SAS012"]),
     ("open_iterative_do", true, &["SAS012"]),
     ("misspelled_proc", true, &["SAS013"]),
+    ("unknown_proc_option", true, &["SAS034"]),
     ("sort_without_by", true, &["SAS010"]),
     ("merge_without_by", true, &["SAS022"]),
     ("first_last_not_in_by", true, &["SAS021"]),
@@ -59,7 +62,15 @@ pub fn entry(class: &str) -> (&'static str, bool, &'static [&'static str]) {
 pub struct Anchor {
     pub line: usize,
     pub rules: Vec<&'static str>,
+    /// The range of the name that a SAS034 finding has to have. Without it, only the line counts.
+    pub range: Option<Range>,
 }
+
+/// Line, column, end line and end column, 1-based, with columns in UTF-16 code units and the end after the last one.
+pub type Range = [usize; 4];
+
+/// The name that `unknown_proc_option` invents. Hand-written seeds may write it in any letter case.
+pub const INVENTED: &str = "zzbogus";
 
 pub struct Seed {
     pub class: &'static str,
@@ -91,6 +102,14 @@ fn blank_statement(source: &Source, statement: &Statement) -> Edit {
     blank(source, statement.start, statement.semicolon + 1)
 }
 
+/// The range of an ASCII word of `length` that starts `skipped` columns after byte `offset`.
+fn range(source: &Source, offset: usize, skipped: usize, length: usize) -> Range {
+    let line = source.line(offset);
+    let line_start = source.text[..offset].rfind('\n').map_or(0, |at| at + 1);
+    let column = source.text[line_start..offset].encode_utf16().count() + 1 + skipped;
+    [line, column, line, column + length]
+}
+
 struct Seeder<'a> {
     source: &'a Source,
     /// Names of the macros of the corpus with their keyword parameters.
@@ -117,7 +136,7 @@ impl<'a> Seeder<'a> {
 
     /// An anchor at the line of `offset` with the rules of the class.
     fn at(&self, class: &str, offset: usize) -> Anchor {
-        Anchor { line: self.source.line(offset), rules: entry(class).2.to_vec() }
+        Anchor { line: self.source.line(offset), rules: entry(class).2.to_vec(), range: None }
     }
 
     /// Like `at`, but a gap when the contract lets the rule skip the step because it could generate the missing part.
@@ -208,12 +227,35 @@ impl<'a> Seeder<'a> {
             let header = first == "proc" && matches!(after, "by" | "var" | "tables" | "column");
             if boundary || assignments || header {
                 let mut anchors = vec![self.at("missing_semicolon", this.semicolon)];
+                // The next statement becomes a part of the PROC statement, so its first word is a name there.
+                if header && procs::REVIEWED.contains(&self.step_name(this)) {
+                    // The `;` becomes a space, so the columns of the next statement stay.
+                    let word = Some(range(source, next.start, 0, after.len()));
+                    anchors.push(Anchor { line: source.line(next.start), rules: vec!["SAS034"], range: word });
+                }
                 // `proc sort data=a by x;` has no BY statement left, so SAS010 at the PROC is right too.
                 let sort = header && after == "by" && self.step_name(this) == "sort";
                 if sort && !this.step.is_some_and(|step| source.has_macro(step, &self.macro_names)) {
                     anchors.push(self.at("sort_without_by", this.start));
                 }
                 self.add("missing_semicolon", vec![blank(source, this.semicolon, this.semicolon + 1)], anchors);
+            }
+        }
+    }
+
+    /// An invented option at the end of each PROC statement that SAS034 checks, once with a value and once bare.
+    fn unknown_proc_options(&mut self) {
+        let source = self.source;
+        for statement in proc_statements(source) {
+            for (value, bare) in [("=1", false), ("", true)] {
+                let mut anchor = self.at("unknown_proc_option", statement.end);
+                // The name follows one space.
+                anchor.range = Some(range(source, statement.end, 1, INVENTED.len()));
+                if bare && statement.macro_code {
+                    anchor.rules.clear();
+                }
+                let text = format!(" {INVENTED}{value}");
+                self.add("unknown_proc_option", vec![insert(statement.end, &text)], vec![anchor]);
             }
         }
     }
@@ -949,6 +991,8 @@ pub fn mutants(sources: &[Source]) -> Vec<Seed> {
         seeder.identical_branches();
         seeder.lookalike_characters();
         seeder.runtime();
+        // Last, because `lookalike_characters` picks its character by the number of seeds before it.
+        seeder.unknown_proc_options();
         seeds.append(&mut seeder.seeds);
     }
     seeds
@@ -962,10 +1006,18 @@ pub fn hand_written(name: &str, text: String) -> Seed {
         if let Some((_, marker)) = line.split_once("/*@") {
             let class = marker.split_once("*/").expect("the marker is closed").0;
             classes.push(entry(class));
-            anchors.push(Anchor { line: index + 1, rules: entry(class).2.to_vec() });
+            anchors.push(Anchor { line: index + 1, rules: entry(class).2.to_vec(), range: None });
         }
     }
     assert_eq!(classes.len(), 1, "{name}: a seed file marks one defect line");
     let (class, is_static, _) = classes[0];
+    if class == "unknown_proc_option" {
+        let line = text.lines().nth(anchors[0].line - 1).expect("the marker line");
+        let lower = line.to_ascii_lowercase();
+        let found: Vec<usize> = lower.match_indices(INVENTED).map(|(at, _)| at).collect();
+        assert_eq!(found.len(), 1, "{name}: the marked line holds {INVENTED} once");
+        let column = line[..found[0]].encode_utf16().count() + 1;
+        anchors[0].range = Some([anchors[0].line, column, anchors[0].line, column + INVENTED.len()]);
+    }
     Seed { class, is_static, file: name.to_string(), text, anchors, hand_written: true }
 }

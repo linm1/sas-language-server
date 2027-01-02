@@ -1,5 +1,6 @@
 //! Completion of statements, procedures, functions, macros, macro variables, data sets, formats and variables.
 
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, HashSet};
 
 use lsp_types::{
@@ -12,6 +13,7 @@ use crate::analysis::SymbolKind;
 use crate::builtins::{self, Keyword};
 use crate::context::{CursorContext, Step, cursor_context, previous_word};
 use crate::document::Document;
+use crate::functions;
 use crate::language::Dialect;
 use crate::navigation::in_scope;
 use crate::study::Catalogs;
@@ -60,7 +62,7 @@ pub fn complete(workspace: &Workspace, document: &Document, position: Position) 
     items.finish()
 }
 
-/// The completion items, keyed by label so that each label appears once.
+/// The completion items by label, so that each label appears once. A function of `functions.rs` has a key of its own.
 struct Items {
     replace: Range,
     items: BTreeMap<String, CompletionItem>,
@@ -81,7 +83,12 @@ impl Items {
     ) {
         let snippet = insert.as_ref().is_some_and(|text| text.contains('$'));
         let new_text = insert.unwrap_or_else(|| label.clone());
-        self.items.entry(label.to_ascii_lowercase()).or_insert(CompletionItem {
+        let mut key = label.to_ascii_lowercase();
+        // A variable with the name of a function of `functions.rs` is offered next to the function.
+        if kind == CompletionItemKind::FUNCTION && functions::signature(&key).is_some() {
+            key.push('(');
+        }
+        self.items.entry(key).or_insert(CompletionItem {
             label,
             kind: Some(kind),
             detail,
@@ -166,6 +173,11 @@ fn functions(workspace: &Workspace, items: &mut Items) {
                 Some(insert),
             );
         }
+    }
+    // A function of the workspace with the same name was added before and is kept.
+    for (name, signature) in functions::SIGNATURES.iter() {
+        let insert = format!("{name}($0)");
+        items.add(name.to_string(), CompletionItemKind::FUNCTION, Some(signature.to_string()), None, Some(insert));
     }
 }
 
@@ -323,7 +335,9 @@ fn variables(workspace: &Workspace, document: &Document, context: &CursorContext
         })
         .map(|occurrence| occurrence.name.as_str())
         .collect();
-    for dataset in read {
+    // A step can read a data set many times, and its columns are searched in the workspace once.
+    let mut searched = HashSet::new();
+    for dataset in read.into_iter().filter(|dataset| searched.insert(*dataset)) {
         for column in workspace.columns(dataset) {
             items.add(
                 column,
@@ -335,23 +349,76 @@ fn variables(workspace: &Workspace, document: &Document, context: &CursorContext
         }
     }
     let mut names = HashSet::new();
-    collect_identifiers(document, step, context, &mut names);
+    // The names of the PROC FCMP functions of the workspace, which are read once and only for a step with a call.
+    let fcmp_names = LazyCell::new(|| -> HashSet<&str> {
+        let definitions = workspace.files().flat_map(|(_, file)| file.definitions());
+        definitions
+            .filter(|occurrence| occurrence.kind == SymbolKind::Function)
+            .map(|occurrence| occurrence.name.as_str())
+            .collect()
+    });
+    let is_defined = |name: &str| fcmp_names.contains(name.to_ascii_lowercase().as_str());
+    collect_identifiers(document, step, None, context, &is_defined, &mut names);
     for name in names {
         items.add(name, CompletionItemKind::VARIABLE, Some("variable".to_string()), None, None);
     }
 }
 
-/// Collects the identifiers of a subtree except the word under the cursor.
-fn collect_identifiers(document: &Document, node: Node, context: &CursorContext, names: &mut HashSet<String>) {
+/// Collects the identifiers of a subtree except the word under the cursor and the names of functions, routines and
+/// methods. `skipped` is such a name in a node above, which can stand further down the tree.
+fn collect_identifiers<'tree>(
+    document: &Document,
+    node: Node<'tree>,
+    skipped: Option<Node<'tree>>,
+    context: &CursorContext,
+    is_defined: &dyn Fn(&str) -> bool,
+    names: &mut HashSet<String>,
+) {
+    if Some(node) == skipped {
+        return;
+    }
     if node.kind() == "identifier" && node.end_byte() != context.offset {
         let text = document.node_text(node);
         if text.len() > 1 && builtins::function(text).is_none() {
             names.insert(text.to_string());
         }
     }
+    let skipped = function_name(document, node, is_defined).or(skipped);
+    // The name that can follow FINISH is the name of a PROC IML module.
+    let end_name = node.child_by_field_name("end_name").filter(|_| node.kind() == "module_definition");
     let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_identifiers(document, child, context, names);
+    for child in node.children(&mut cursor).filter(|child| Some(*child) != end_name) {
+        collect_identifiers(document, child, skipped, context, is_defined, names);
+    }
+}
+
+/// Returns the node below a PROC FCMP or PROC IML declaration, a CALL statement or a call that names a function, a
+/// routine, a module or a method and is therefore no variable. A call names a function when `functions.rs` or PROC FCMP
+/// has it, because any other name before parentheses can be an array.
+fn function_name<'tree>(
+    document: &Document,
+    node: Node<'tree>,
+    is_defined: &dyn Fn(&str) -> bool,
+) -> Option<Node<'tree>> {
+    match node.kind() {
+        "function_definition" | "module_definition" => node.child_by_field_name("name"),
+        "call_statement" => node.child_by_field_name("routine"),
+        // The word after RUN is a PROC IML module.
+        "run_statement" => node.named_children(&mut node.walk()).find(|child| child.kind() != "comment"),
+        // The module= option of STORE, LOAD and REMOVE names PROC IML modules.
+        "option" => {
+            let name = node.child_by_field_name("name")?;
+            node.child_by_field_name("value").filter(|_| document.node_text(name).eq_ignore_ascii_case("module"))
+        }
+        "call_expression" => {
+            let function = node.child_by_field_name("function")?;
+            if function.kind() == "member_expression" {
+                return function.child_by_field_name("member");
+            }
+            let name = document.node_text(function);
+            (functions::signature(name).is_some() || is_defined(name)).then_some(function)
+        }
+        _ => None,
     }
 }
 

@@ -1,0 +1,2 @@
+PROC PRINT DATA=SASHELP.CLASS ZZBOGUS=1; /*@unknown_proc_option*/
+RUN;

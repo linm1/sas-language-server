@@ -1,6 +1,7 @@
 //! The findings of a program, which are its syntax errors and the checks of `docs/validation/CONTRACT.md`, and the
 //! quick fixes for them.
 
+mod options;
 mod recovery;
 #[cfg(test)]
 mod rule_tests;

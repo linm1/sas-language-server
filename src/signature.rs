@@ -8,6 +8,7 @@ use tree_sitter::Node;
 use crate::analysis::SymbolKind;
 use crate::builtins::{self, Callable};
 use crate::document::Document;
+use crate::functions;
 use crate::study::Catalogs;
 use crate::workspace::Workspace;
 
@@ -24,7 +25,10 @@ pub fn signature_help(workspace: &Workspace, document: &Document, position: Posi
     } else {
         let builtin_call =
             if kind == CallKind::Routine { builtins::call_routine(&name) } else { builtins::function(&name) };
-        builtin_call.and_then(builtin).or_else(|| user_function(workspace, &name))?
+        builtin_call
+            .and_then(builtin)
+            .or_else(|| user_function(workspace, &name))
+            .or_else(|| if kind == CallKind::Function { added_function(&name) } else { None })?
     };
     let active_parameter = if kind == CallKind::Macro {
         macro_parameter(&parameters, &arguments)
@@ -64,6 +68,12 @@ type Signature = (String, Vec<String>, Option<String>);
 
 fn builtin(callable: &Callable) -> Option<Signature> {
     Some((callable.signature(), callable.labels(), Some(callable.description.to_string())))
+}
+
+/// Returns the signature of a function that has no description.
+fn added_function(name: &str) -> Option<Signature> {
+    let signature = functions::signature(name)?;
+    Some((signature.to_string(), functions::parameters(signature)?, None))
 }
 
 /// Returns the index of the macro parameter that the last argument fills. A keyword argument such as `by=x` fills

@@ -2,5 +2,6 @@ node_modules/
 out/
 server/
 LICENSE
+THIRD_PARTY_NOTICES.md
 .vscode-test/
 *.vsix

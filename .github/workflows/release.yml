@@ -144,15 +144,16 @@ jobs:
             exit 1
           fi
 
-      - name: Archive the executable
+      - name: Archive the executable with the licence and the third-party notices
         shell: bash
         run: |
-          mkdir -p dist
-          cd target/${{ matrix.target }}/release
+          mkdir -p dist package
+          cp "$EXECUTABLE" LICENSE THIRD_PARTY_NOTICES.md package/
+          cd package
           if [ "${{ matrix.archive }}" = "zip" ]; then
-            7z a ../../../dist/sas-language-server-${{ matrix.target }}.zip ${{ matrix.exe }}
+            7z a ../dist/sas-language-server-${{ matrix.target }}.zip ${{ matrix.exe }} LICENSE THIRD_PARTY_NOTICES.md
           else
-            tar czf ../../../dist/sas-language-server-${{ matrix.target }}.tar.gz ${{ matrix.exe }}
+            tar czf ../dist/sas-language-server-${{ matrix.target }}.tar.gz ${{ matrix.exe }} LICENSE THIRD_PARTY_NOTICES.md
           fi
 
       - uses: actions/setup-node@v4
@@ -169,7 +170,7 @@ jobs:
           npm ci --no-audit --no-fund
           npm run package -- --target ${{ matrix.vsix }} --out ../../dist/sas-language-server-${{ matrix.vsix }}.vsix
 
-      - name: The archive and the .vsix file hold the built executable
+      - name: The archive and the .vsix file hold the built executable, the licence and the third-party notices
         shell: bash
         run: |
           unpacked=$(mktemp -d "$RUNNER_TEMP/unpacked.XXXXXX")
@@ -183,11 +184,17 @@ jobs:
             unzip -q "$package" -d "$unpacked/vsix"
           fi
 
-          names=$(ls -A "$unpacked/archive")
-          if [ "$names" != "${{ matrix.exe }}" ]; then
-            echo "::error::The archive holds '$names' instead of only ${{ matrix.exe }}."
+          names=$(ls -A "$unpacked/archive" | LC_ALL=C sort | paste -sd ' ' -)
+          expected=$(printf '%s\n' "${{ matrix.exe }}" LICENSE THIRD_PARTY_NOTICES.md | LC_ALL=C sort | paste -sd ' ' -)
+          if [ "$names" != "$expected" ]; then
+            echo "::error::The archive holds '$names' instead of '$expected'."
             exit 1
           fi
+          # vsce adds .txt to the name of a licence file without an extension.
+          cmp LICENSE "$unpacked/archive/LICENSE"
+          cmp LICENSE "$unpacked/vsix/extension/LICENSE.txt"
+          cmp THIRD_PARTY_NOTICES.md "$unpacked/archive/THIRD_PARTY_NOTICES.md"
+          cmp THIRD_PARTY_NOTICES.md "$unpacked/vsix/extension/THIRD_PARTY_NOTICES.md"
           for file in "$unpacked/archive/${{ matrix.exe }}" "$unpacked/vsix/extension/server/${{ matrix.exe }}"; do
             if ! cmp "$EXECUTABLE" "$file"; then
               echo "::error::$file is missing or differs from the built executable."

@@ -138,9 +138,18 @@ suite('mcp', () => {
     const text = definition.env.SAS_LANGUAGE_SERVER_SETTINGS;
     assert.strictEqual(typeof text, 'string', 'SAS_LANGUAGE_SERVER_SETTINGS is not a string');
     const settings = JSON.parse(text as string) as Record<string, unknown>;
-    assert.deepStrictEqual(Object.keys(settings).sort(), ['autocall', 'diagnostics', 'macroVariables']);
+    assert.deepStrictEqual(Object.keys(settings).sort(), [
+      'autocall',
+      'diagnostics',
+      'macroVariables',
+      'procedureOptions',
+      'procedures',
+    ]);
     assert.deepStrictEqual(settings.autocall, []);
     assert.deepStrictEqual(settings.macroVariables, []);
+    assert.deepStrictEqual(settings.procedures, []);
+    assert.deepStrictEqual(settings.procedureOptions, {});
+    assert.strictEqual((settings.diagnostics as Record<string, unknown>).procedureOptions, true);
 
     const configuration = vscode.workspace.getConfiguration('sasLanguageServer');
     try {
@@ -156,6 +165,25 @@ suite('mcp', () => {
       await removeSetting('log');
     }
     await waitFor(() => controller.isRunning(), 'the language client runs again after the log setting is removed');
+  });
+
+  test('passes the procedure settings to the MCP server', async () => {
+    const controller = await activateExtension();
+    const configuration = vscode.workspace.getConfiguration('sasLanguageServer');
+    try {
+      await configuration.update('procedures', ['notaproc'], vscode.ConfigurationTarget.Global);
+      await configuration.update('procedureOptions', { print: ['zzbogus'] }, vscode.ConfigurationTarget.Global);
+      await configuration.update('diagnostics.procedureOptions', false, vscode.ConfigurationTarget.Global);
+      const text = onlyDefinition(controller).env?.SAS_LANGUAGE_SERVER_SETTINGS;
+      const settings = JSON.parse(text as string) as Record<string, unknown>;
+      assert.deepStrictEqual(settings.procedures, ['notaproc']);
+      assert.deepStrictEqual(settings.procedureOptions, { print: ['zzbogus'] });
+      assert.strictEqual((settings.diagnostics as Record<string, unknown>).procedureOptions, false);
+    } finally {
+      await removeSetting('procedures');
+      await removeSetting('procedureOptions');
+      await removeSetting('diagnostics.procedureOptions');
+    }
   });
 
   test('uses sasLanguageServer.path as the command of the definition', async () => {
