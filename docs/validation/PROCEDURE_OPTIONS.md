@@ -53,7 +53,7 @@ A name is known when one of these holds. Letter case does not matter.
 ### When an unknown name is not reported
 
 - The name holds `&` or `%`, as `zz&x=1`, `&x.zz=1` and `zzbogus%sysfunc(x)=1`.
-- A bare name follows macro code that is a part of the statement of its own, because the macro code can end with the start of a value. This is a macro variable or a macro call between the options, an option whose name holds `&` or `%`, and a `%IF` or `%DO` in the statement, as in `&opts zzbogus`, `%opts(x=1) zzbogus` and `&a=b zzbogus`. It applies to every bare name up to the end of the statement. An option with a value is still reported there, as in `&opts zzbogus=1`. A macro variable or a macro call in the value of an option is not such macro code, so `data=&ds zzbogus`, `out=&lib..b zzbogus` and `data=%ds() zzbogus` are reported.
+- A bare name follows macro code that is a part of the statement of its own, because the macro code can end with the start of a value. This is a macro variable or a macro call between the options, an option whose name holds `&` or `%`, and a `%IF` or `%DO` in the statement, as in `&opts zzbogus`, `%opts(x=1) zzbogus` and `&a=b zzbogus`. It applies to every bare name up to the end of the statement. An option with a value is still reported there, as in `&opts zzbogus=1`. A macro variable or a macro call in the value of an option is not such macro code, so `data=&ds zzbogus`, `out=&lib..b zzbogus` and `data=%ds() zzbogus` are reported. A quoted string is not macro code either, whatever it holds, so `'foo%'=1 zzbogus` and `"foo&x"=1 zzbogus` are reported for `zzbogus`.
 - A bare name starts directly after an option with a value, a number or a string, without white space or a comment between them. It is the rest of a value that the grammar splits, as `G` in `sortsize=25G`. A comment between them does not silence the name, so `noprint/* c */zzbogus` and `zzbogus/* c */` are reported. `sortsize=25 G` is reported for `G`.
 - A bare `to` or `by` is followed by a number, by a sign and a number or by a macro variable. It belongs to a list such as `timelist=0 to 20 by 2` of PROC LIFETEST and `ridge=0 to 0.1 by 0.01` of PROC REG.
 - A bare name is next to an operator other than `/`, such as `,`, `*` or `:`. White space between them does not matter, so `zzbogus * zzother` is not reported.
@@ -149,7 +149,7 @@ Text outside ASCII before the name, in a string or a comment, moves the range by
 
 `python scripts/build_procedure_options.py <checkout of the extension>` writes `options.json` from the local checkout and the supplement. It uses the Python standard library only, and the same input gives the same bytes on every operating system. It fails when a reviewed procedure has no entry in the source or in the supplement, or when an entry of `options` has no source.
 
-`THIRD_PARTY_NOTICES.md` names the source, its commit, SAS Institute Inc., the Apache License 2.0 and what was changed. Each release archive holds the executable, `LICENSE` and `THIRD_PARTY_NOTICES.md` and nothing else, and each `.vsix` file holds `LICENSE` and `THIRD_PARTY_NOTICES.md` in the folder of the extension.
+`THIRD_PARTY_NOTICES.md` names the source, its commit, SAS Institute Inc., the Apache License 2.0 and what was changed. Each release archive holds the executable, `LICENSE` and `THIRD_PARTY_NOTICES.md` and nothing else, and the package of the extension takes in `LICENSE` and `THIRD_PARTY_NOTICES.md` from the folder of the extension. `vsce` adds `.txt` to a licence file without a file extension, so the `.vsix` file holds them as `extension/LICENSE.txt` and `extension/THIRD_PARTY_NOTICES.md`.
 
 ## Signatures of functions
 
@@ -160,7 +160,7 @@ The server knows the 530 functions of `server/pubsdata/Functions/en/base.json` o
 - **Completion** offers the name in lower case as a function with the insert text `name($0)` and the signature as detail.
 - A function with several forms, or whose syntax text cannot be read reliably, has its name only. Hover then shows the name in upper case without parentheses in a `sas` code block, the detail of completion is the same name, and signature help gives no signature.
 - At least 400 of the 530 functions have parameters or `()`. A signature holds the name, parameter names of letters, digits, `_` and `-` with an optional `(s)` or `...` after them, and the characters `(`, `)`, `,`, `<`, `>` and space, with the brackets in pairs. It holds no markup of the source.
-- A function that PROC FCMP of the workspace defines under the same name keeps its own signature in signature help, and a variable of the program with such a name is still offered as a variable next to the function.
+- A function that PROC FCMP of the workspace defines under the same name keeps its own signature in signature help, and a variable of the program with such a name is still offered as a variable next to the function. The name in a call and the name after FUNCTION or SUBROUTINE in PROC FCMP are not variables, so they add no variable.
 - No rule uses the functions. A call of an unknown function gives no finding.
 
 | Call | Signature |
