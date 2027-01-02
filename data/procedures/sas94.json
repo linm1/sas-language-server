@@ -54,7 +54,9 @@
         {"url": "https://documentation.sas.com/doc/en/pgmsascdc/9.4_3.5/proc/n1c16dxnndwfzyn14o1kb8a4312m.htm", "read": "complete"},
         {"url": "https://support.sas.com/documentation/cdl/en/proc/65145/HTML/default/n1c16dxnndwfzyn14o1kb8a4312m.htm", "read": "complete"}
       ],
-      "options": [],
+      "options": [
+        {"names": ["sessref"], "source": "https://documentation.sas.com/doc/en/pgmsascdc/9.4_3.5/proc/n1c16dxnndwfzyn14o1kb8a4312m.htm"}
+      ],
       "tolerated": []
     },
     "freq": {
