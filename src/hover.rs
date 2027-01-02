@@ -6,6 +6,7 @@ use tree_sitter::Node;
 use crate::analysis::{Occurrence, SymbolKind, format_name};
 use crate::builtins;
 use crate::document::Document;
+use crate::functions;
 use crate::navigation::{display_name, occurrence_at};
 use crate::study::Catalogs;
 use crate::workspace::Workspace;
@@ -75,7 +76,13 @@ fn entity(workspace: &Workspace, document: &Document, occurrence: &Occurrence) -
             .map(|keyword| format!("Automatic macro variable `&{}`\n\n{}", name.to_uppercase(), keyword.description)),
         SymbolKind::Function => builtins::function(name)
             .or_else(|| builtins::call_routine(name))
-            .map(|function| format!("```sas\n{}\n```\n{}", function.signature(), function.description)),
+            .map(|function| format!("```sas\n{}\n```\n{}", function.signature(), function.description))
+            .or_else(|| {
+                // A CALL routine with the name of a function has other parameters, as RANNOR.
+                let leaf = document.leaf_at(document.offset(occurrence.range.start));
+                let routine = leaf.parent().is_some_and(|parent| parent.kind() == "call_statement");
+                functions::signature(name).filter(|_| !routine).map(|signature| format!("```sas\n{signature}\n```"))
+            }),
         SymbolKind::Format => builtins::keyword(builtins::FORMATS, &format_name(name))
             .map(|format| format!("Format `{}`\n\n{}", occurrence.display.to_uppercase(), format.description)),
         SymbolKind::Dataset => {

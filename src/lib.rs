@@ -8,6 +8,7 @@ pub mod context;
 pub mod diagnostics;
 pub mod document;
 pub mod formatting;
+pub mod functions;
 pub mod hierarchy;
 pub mod hover;
 pub mod inlay;

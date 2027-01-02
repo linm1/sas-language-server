@@ -10,3 +10,4 @@
 The executable contains data from this work in a changed form:
 
 - `data/procedures/options.json` has the names and aliases of the options of each PROC statement from `Procedures/en`. The descriptions and values were left out, the names were changed to lower case and sorted, and options of SAS 9.4 from `data/procedures/sas94.json` were added.
+- `data/functions/signatures.json` has the names and parameter names of 530 functions from `Functions/en/base.json`. The descriptions were left out, and the parameters were written in one form.

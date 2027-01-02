@@ -6,6 +6,8 @@
 - SAS013 accepts the procedures of the option table, such as PROC DOWNLOAD, PROC BART and PROC GAMMOD. Recovery from syntax errors in the body of their steps changes with this. These errors are now reported, and a file with such an error can lose SAS006 warnings.
 - The VS Code extension declares the settings `sasLanguageServer.procedures`, `sasLanguageServer.procedureOptions` and `sasLanguageServer.diagnostics.procedureOptions`.
 - Each release archive and each `.vsix` file holds `LICENSE` and `THIRD_PARTY_NOTICES.md`.
+- Completion, hover and signature help know 530 more functions by their names and parameters, without descriptions.
+- Completion no longer offers the names of CALL routines, hash object methods and called PROC FCMP functions as variables.
 - Study mode compares SAS programs with the specification workbooks named in the setting `specWorkbooks`, with the new warnings SAS040 to SAS044. The setting `diagnostics.spec` turns these warnings off.
 - Macro catalogues named in the setting `macroCatalogs` describe macros whose source is not in the workspace. They affect SAS006, SAS026 and SAS027, add the warning SAS033, and give hover, signature help and completion for these macros.
 - The MCP server lists three new tools, `spec_lookup`, `scaffold_dataset` and `macro_lookup`, and `validate_sas` and `diagnose` take a `dataset` argument.

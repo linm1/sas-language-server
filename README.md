@@ -318,6 +318,8 @@ The hook configuration files are `.claude/settings.json`, `.codex/hooks.json`, `
 | `src/diagnostics/semantic.rs`, `src/diagnostics/semantic/` | SAS031 and SAS032, which read the program as statements and steps |
 | `src/diagnostics/options.rs` | SAS034, the unknown option of a PROC statement |
 | `src/procedures.rs` | the procedures and options of the option table |
+| `src/functions.rs` | the signatures of the functions that `src/builtins.rs` lacks |
+| `data/functions/signatures.json` | the generated signatures of these functions |
 | `data/procedures/options.json` | the generated options of the PROC statement of each procedure |
 | `data/procedures/sas94.json` | the options of SAS 9.4 that the source of the option table lacks |
 | `src/check.rs` | the `check` command and the hooks |
@@ -340,6 +342,7 @@ The hook configuration files are `.claude/settings.json`, `.codex/hooks.json`, `
 | `scripts/release_gate.sh` | the check that every job of a release run succeeded before it is published |
 | `scripts/build_macro_catalog.py` | a macro catalogue from Markdown files |
 | `scripts/build_procedure_options.py` | writes `data/procedures/options.json` |
+| `scripts/build_function_signatures.py` | writes `data/functions/signatures.json` |
 | `tests/check_cli.rs` | the `check` command and the hook input of each agent |
 | `tests/corpus.rs` | every feature at many positions of the probe programs and, when it is checked out, the external corpus, with UTF-8 and UTF-16 positions |
 | `tests/incremental.rs` | random edits through incremental parsing, compared with fresh parses |
@@ -354,6 +357,8 @@ The hook configuration files are `.claude/settings.json`, `.codex/hooks.json`, `
 
 The option table `data/procedures/options.json` comes from the [SAS extension for VS Code](https://github.com/sassoftware/vscode-sas-extension) of SAS Institute Inc., under the Apache License 2.0, and from the SAS 9.4 documentation that `data/procedures/sas94.json` names. `THIRD_PARTY_NOTICES.md` names the commit and the changes. `python scripts/build_procedure_options.py <checkout of the extension>` writes the file again. [`docs/validation/PROCEDURE_OPTIONS.md`](docs/validation/PROCEDURE_OPTIONS.md) describes the table and the rule SAS034.
 
+The names and parameters of the further functions in `data/functions/signatures.json` come from the same extension, and `python scripts/build_function_signatures.py <checkout of the extension>` writes the file again.
+
 ## Limitations
 
 - An edit that keeps the size and modification time of a file, or one made through another hard link, is not seen until the stamp of the file changes.
@@ -361,7 +366,7 @@ The option table `data/procedures/options.json` comes from the [SAS extension fo
 - `FIRST.` and `LAST.` variables written as name literals, such as `'first.x'n`, are not checked by SAS021.
 - No macro is expanded. Code that a macro generates is not analysed, and a name that contains a macro reference is not resolved.
 - The variables of a data set are known only when a step of the workspace creates it or it is one of the built-in SASHELP data sets. Procedures other than PROC SORT and PROC SQL are not followed.
-- The descriptions of built-in elements are short summaries. They cover the common functions, procedures and statements, not every one.
+- The descriptions of built-in elements are short summaries. They cover the common functions, procedures and statements, not every one. 530 further functions have a signature or only a name, without a description.
 
 ## Spec data
 
