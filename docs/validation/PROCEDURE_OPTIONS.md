@@ -160,7 +160,7 @@ The server knows the 530 functions of `server/pubsdata/Functions/en/base.json` o
 - **Completion** offers the name in lower case as a function with the insert text `name($0)` and the signature as detail.
 - A function with several forms, or whose syntax text cannot be read reliably, has its name only. Hover then shows the name in upper case without parentheses in a `sas` code block, the detail of completion is the same name, and signature help gives no signature.
 - At least 400 of the 530 functions have parameters or `()`. A signature holds the name, parameter names of letters, digits, `_` and `-` with an optional `(s)` or `...` after them, and the characters `(`, `)`, `,`, `<`, `>` and space, with the brackets in pairs. It holds no markup of the source.
-- A function that PROC FCMP of the workspace defines under the same name keeps its own signature in signature help, and a variable of the program with such a name is still offered as a variable next to the function. The name in a call and the name after FUNCTION or SUBROUTINE in PROC FCMP are not variables, so they add no variable.
+- A function that PROC FCMP of the workspace defines under the same name keeps its own signature in signature help and is offered once in completion, with its own signature. A variable of the program with such a name is still offered as a variable next to the function. The name in a call and the name after FUNCTION or SUBROUTINE in PROC FCMP are not variables, so they add no variable.
 - No rule uses the functions. A call of an unknown function gives no finding.
 
 | Call | Signature |

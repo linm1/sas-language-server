@@ -567,6 +567,87 @@ run;
     session.close();
 }
 
+/// A PROC FCMP function with the name of an added function.
+const FCMP: &str = "proc fcmp outlib=work.f.p;
+  function RoundZ(first, second);
+    return (first + second);
+  endsub;
+run;
+";
+
+/// The kinds of the completion items named `roundz` in any letter case, in ascending order. A function among them has
+/// to show the parameters of the PROC FCMP function.
+fn roundz_kinds(items: &[Value]) -> Vec<u64> {
+    let named = |item: &&Value| item["label"].as_str().is_some_and(|label| label.eq_ignore_ascii_case("roundz"));
+    let mut kinds = Vec::new();
+    for item in items.iter().filter(named) {
+        if item["kind"] == FUNCTION {
+            let detail = item["detail"].as_str().unwrap_or("");
+            let own = detail.contains("first") && detail.contains("second") && !detail.contains("rounding-unit");
+            assert!(own, "{item}");
+        }
+        kinds.push(item["kind"].as_u64().expect("an item has a kind"));
+    }
+    kinds.sort_unstable();
+    kinds
+}
+
+/// The name in a call is not a variable, so only a variable of the program is offered next to the function.
+#[test]
+fn the_name_in_a_call_adds_no_variable_next_to_the_function() {
+    let cases: [(&str, &str, &[u64]); 2] =
+        [("called", "", &[FUNCTION]), ("assigned", "  RoundZ = 1;\n", &[FUNCTION, VARIABLE])];
+    for (name, assignment, expected) in cases {
+        let text = format!("data a;\n{assignment}  x = roundz(1, 2);\n  y = ro\nrun;\n");
+        let mut session = Session::start(&format!("call-{name}"), &[("funcs.sas", FCMP)], &text, "utf-16");
+        assert_eq!(roundz_kinds(&session.completion("y = ro")), expected, "{text}");
+        session.close();
+    }
+}
+
+#[test]
+fn the_name_after_function_in_proc_fcmp_adds_no_variable() {
+    let text = "proc fcmp outlib=work.f.p;
+  function RoundZ(first, second);
+    y = ro
+  endsub;
+run;
+";
+    let mut session = Session::open("fcmp-body", text);
+    assert_eq!(roundz_kinds(&session.completion("y = ro")), [FUNCTION]);
+    session.close();
+}
+
+#[test]
+fn a_call_of_an_added_function_adds_no_variable() {
+    let mut session = Session::open("call-only", "data a;\n  x = roundz(1, 2);\n  y = ro\nrun;\n");
+    let items = session.completion("y = ro");
+    assert_eq!(function(&items, "roundz")["detail"], ROWS[2].1);
+    let named = |item: &&Value| item["label"].as_str().is_some_and(|label| label.eq_ignore_ascii_case("roundz"));
+    assert_eq!(items.iter().filter(named).count(), 1, "the function only");
+    session.close();
+}
+
+/// A subroutine is called with CALL, so the test does not say whether completion offers it in an expression.
+#[test]
+fn the_name_after_subroutine_in_proc_fcmp_adds_no_variable() {
+    let text = "proc fcmp outlib=work.f.p;
+  subroutine RoundZ(first, second);
+    y = ro
+  endsub;
+run;
+";
+    let mut session = Session::open("subroutine-body", text);
+    let items = session.completion("y = ro");
+    // Completion gives items here, so the absence of the variable says something.
+    function(&items, "substr");
+    let variable = items.iter().any(|item| {
+        item["label"].as_str().is_some_and(|label| label.eq_ignore_ascii_case("roundz")) && item["kind"] == VARIABLE
+    });
+    assert!(!variable, "the name of the subroutine is not a variable");
+    session.close();
+}
+
 /// `é` is two bytes and one UTF-16 code unit, and `😀` is four bytes and two units. A position that is read in the
 /// wrong encoding lands in another argument or outside the call.
 #[test]

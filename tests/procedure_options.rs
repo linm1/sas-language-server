@@ -207,6 +207,9 @@ fn a_bare_name_after_macro_code_in_the_statement_is_not_reported() {
             "proc print data=%ds() «zzbogus»; run;",
             "proc sort data=a out=&lib..b «zzbogus»; by x; run;",
             "proc print data=a width=&w «zzbogus»; run;",
+            // A quoted string is not macro code, whatever it holds.
+            "proc print data=a 'foo%'=1 «zzbogus»; run;",
+            "proc print data=a \"foo&x\"=1 «zzbogus»; run;",
             "proc print data=a &opts; run; proc print data=a «zzbogus»; run;",
             "proc print data=a &opts noobs zzone zztwo; run;",
             "proc print data=a %opts(x=1) zzbogus; run;",
