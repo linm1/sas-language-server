@@ -648,6 +648,45 @@ run;
     session.close();
 }
 
+/// A name in a call is not a variable, also where completion offers variables but no functions. `arr(1)` has the form
+/// of a call and is an element of the array `arr`.
+#[test]
+fn the_names_of_calls_are_not_variables_at_the_start_of_a_statement() {
+    let definitions = "proc fcmp outlib=work.f.p;
+  function MyFun(a);
+    return (a);
+  endsub;
+  subroutine mysub(a);
+    outargs a;
+    a = a + 1;
+  endsub;
+run;
+";
+    let text = "data a;
+  array arr(3);
+  val = myfun(1);
+  call mysub(val);
+  call symputx(\"k\", val);
+  rc = h.definekey(\"k\");
+  h.definedone();
+  arr(1) = 2;
+  my = 0;
+run;
+";
+    let mut session = Session::start("statement", &[("funcs.sas", definitions)], text, "utf-16");
+    let items = session.completion("\n  my");
+    let variable = |name: &str| {
+        items.iter().any(|item| {
+            item["label"].as_str().is_some_and(|label| label.eq_ignore_ascii_case(name)) && item["kind"] == VARIABLE
+        })
+    };
+    let called: Vec<&str> =
+        ["myfun", "mysub", "symputx", "definekey", "definedone"].into_iter().filter(|name| variable(name)).collect();
+    let missing: Vec<&str> = ["val", "rc", "arr"].into_iter().filter(|name| !variable(name)).collect();
+    assert_eq!((called, missing), (vec![], vec![]), "called names that are variables, and missing variables");
+    session.close();
+}
+
 /// `é` is two bytes and one UTF-16 code unit, and `😀` is four bytes and two units. A position that is read in the
 /// wrong encoding lands in another argument or outside the call.
 #[test]

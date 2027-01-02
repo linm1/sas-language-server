@@ -131,6 +131,9 @@ fn options_with_a_value_and_bare_names_are_checked() {
             "proc print data=a «outest»=b; run;",
             "proc print data=a «outstat»=b; run;",
             "proc print data=a «dupout»=b; run;",
+            "proc print data=a «base»; run;",
+            "proc print data=a «dupout»; run;",
+            "proc print data=a «outest»; run;",
             "proc freq data=a formchar(1,2,7)='|-+'; run;",
         ],
     );
@@ -187,6 +190,8 @@ fn options_aliases_and_prefixes_of_three_letters_are_known_without_letter_case()
             "proc sort data=a nodup; by x; run;",
             "Proc Print Data=a NoObs; run;",
             "PROC REPORT DATA=A NOWD HEADLINE; RUN;",
+            "proc format casfmtlib=\"f\" sessref=casauto; run;",
+            "proc format casfmtlib=\"f\" sessref=casauto «zzbogus»=1; run;",
         ],
     );
 }
@@ -210,6 +215,13 @@ fn a_bare_name_after_macro_code_in_the_statement_is_not_reported() {
             // A quoted string is not macro code, whatever it holds.
             "proc print data=a 'foo%'=1 «zzbogus»; run;",
             "proc print data=a \"foo&x\"=1 «zzbogus»; run;",
+            // A macro variable or a macro call that ends a value is not, also in a range or a list.
+            "proc lifetest data=a timelist=0 to &last «zzbogus»; time t*c(0); run;",
+            "proc lifetest data=a timelist=0 to 20 by &step «zzbogus»; time t*c(0); run;",
+            "proc lifetest data=a timelist=1,&last «zzbogus»; time t*c(0); run;",
+            "proc lifetest data=a timelist=0 to %eval(&n) «zzbogus»; time t*c(0); run;",
+            "proc lifetest data=a timelist=0 to 20 &opts zzbogus; time t*c(0); run;",
+            "proc print data=a noobs &opts zzbogus; run;",
             "proc print data=a &opts; run; proc print data=a «zzbogus»; run;",
             "proc print data=a &opts noobs zzone zztwo; run;",
             "proc print data=a %opts(x=1) zzbogus; run;",
@@ -301,6 +313,9 @@ fn to_and_by_are_silent_only_before_a_number_or_a_macro_variable() {
             "proc reg data=a ridge=1 to -1 by -1; model y=x; run;",
             "proc lifetest data=a timelist=-5 to +5 by &s; time t*c(0); run;",
             "proc lifetest data=a timelist=&s to &e by &step; time t*c(0); run;",
+            "proc lifetest data=a timelist=0 to %eval(&n) by 1; time t*c(0); run;",
+            "proc lifetest data=a timelist=0 to -&x by %step(1); time t*c(0); run;",
+            "proc lifetest data=a timelist=0 to &n.00; time t*c(0); run;",
         ],
     );
     // The lost semicolon of `proc sort data=a; by x;` also leaves the step without BY.
